@@ -189,6 +189,8 @@ sbt docs/paradox
 
 ## Commit and PR Format
 
+- When drafting a pull request, you may use the [optional title examples](CONTRIBUTING.md#pull-request-titles).
+
 - Use this body format for non-trivial commits.
 
 ```text
