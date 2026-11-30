@@ -27,11 +27,13 @@ import scala.util.Success
 
 import io.r2dbc.pool.ConnectionPool
 import io.r2dbc.pool.ConnectionPoolConfiguration
+import io.r2dbc.spi.Connection
 import io.r2dbc.spi.ConnectionFactories
 import io.r2dbc.spi.ConnectionFactory
 import io.r2dbc.spi.ConnectionFactoryOptions
 import io.r2dbc.spi.Wrapped
 import io.r2dbc.spi.{ Option => R2dbcOption }
+import reactor.core.publisher.Mono
 
 import org.apache.pekko
 import pekko.Done
@@ -39,6 +41,7 @@ import pekko.actor.CoordinatedShutdown
 import pekko.actor.typed.ActorSystem
 import pekko.actor.typed.Extension
 import pekko.actor.typed.ExtensionId
+import pekko.annotation.InternalApi
 import pekko.persistence.r2dbc.ConnectionFactoryProvider.ConnectionFactoryOptionsCustomizer
 import pekko.persistence.r2dbc.ConnectionFactoryProvider.NoopCustomizer
 import pekko.persistence.r2dbc.internal.ConnectionAdapter
@@ -115,6 +118,23 @@ object ConnectionFactoryProvider extends ExtensionId[ConnectionFactoryProvider] 
     lowerCase(ConnectionFactoryOptions.DRIVER).map(unwrap(_,
       lowerCase(ConnectionFactoryOptions.PROTOCOL).getOrElse("")))
   }
+
+  /**
+   * INTERNAL API
+   *
+   * Eagerly creates the initial connections of the pool.
+   *
+   * The warmup of the pool takes the permits of these connections when it starts, and when it has opened them (or
+   * failed to) it doesn't hand them to the requests that started waiting for a connection in the meantime. With no
+   * permits left (`initial-size = max-size`) such a request would wait until something else uses the pool, or until
+   * `acquire-timeout`. Acquiring and releasing a connection after the warmup makes the pool serve the waiting requests.
+   */
+  @InternalApi private[r2dbc] def warmup(pool: ConnectionPool): Future[Done] =
+    pool
+      .warmup()
+      .onErrorResume(_ => Mono.empty[Integer]())
+      .`then`(pool.create().flatMap[Void]((connection: Connection) => Mono.from(connection.close())))
+      .asFutureDone()
 }
 
 class ConnectionFactoryProvider(system: ActorSystem[?]) extends Extension {
@@ -316,7 +336,8 @@ class ConnectionFactoryProvider(system: ActorSystem[?]) extends Extension {
     val pool = new ConnectionPool(poolConfiguration.build())
 
     // eagerly create initialSize connections
-    pool.warmup().asFutureDone() // don't wait for it
+    if (settings.initialSize > 0)
+      ConnectionFactoryProvider.warmup(pool) // don't wait for it
 
     pool
   }
