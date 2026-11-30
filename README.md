@@ -11,6 +11,25 @@ Version 1.0.0 has been released. Any contributions are welcome. Please observe t
 
 * [Current Apache Pekko Persistence R2DBC documentation](https://pekko.apache.org/docs/pekko-persistence-r2dbc/current/)
 
+## Scala 2 optimizer
+
+Scala 2 inlining is off by default for local development and ordinary CI because it can leave stale method
+bodies during incremental compilation. Scala 3 builds are unchanged. The official nightly snapshot and signed release candidate builds keep the existing optimizer flags.
+
+Use a clean build with `-Dpekko.scala2.optimizer=true` to build optimized jars locally or to reproduce an
+optimized release. For binary verification, check out the exact release candidate tag and use the artifact
+version from staging, without the RC suffix:
+
+```sh
+sbt -Dpekko.scala2.optimizer=true clean package
+# Replace 2.0.0 with the staged artifact version.
+sbt -Dpekko.scala2.optimizer=true 'set ThisBuild / version := "2.0.0"' '++2.13' clean reproducibleBuildsCheck
+```
+
+For a manual optimized release, pass the same option to the existing clean artifact build in the
+[Pekko release process](https://github.com/apache/pekko-site/wiki/Pekko-Release-Process).
+The existing `-Dpekko.no.inline` opt-out takes precedence.
+
 ## Community
 
 There are several ways to interact with the Pekko community:
