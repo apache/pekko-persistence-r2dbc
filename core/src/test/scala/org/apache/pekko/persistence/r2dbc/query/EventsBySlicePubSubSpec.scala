@@ -262,6 +262,50 @@ class EventsBySlicePubSubSpec
       result.cancel()
     }
 
+    "preserve filtering when publishing a serialized FilteredPayload" in {
+      val testEntityType = nextEntityType()
+      val persistenceId = nextPid(testEntityType)
+      val slice = query.sliceForPersistenceId(persistenceId)
+      val tags = Set("retained")
+      val persister = spawn(TestActors.Persister(PersistenceId.ofUniqueId(persistenceId), tags))
+      val replyProbe = createTestProbe[Done]()
+      val sinkProbe = TestSink[EventEnvelope[String]]()(system.classicSystem)
+      val result = query.eventsBySlices[String](testEntityType, slice, slice, NoOffset).runWith(sinkProbe).request(2)
+
+      try {
+        val topicStatsProbe = createTestProbe[TopicImpl.TopicStats]()
+        eventually {
+          PubSub(typedSystem).eventTopic[String](testEntityType, slice) ! TopicImpl.GetTopicStats(topicStatsProbe.ref)
+          topicStatsProbe.receiveMessage().localSubscriberCount shouldBe 1
+        }
+
+        val ordinary = "\"ordinary\""
+        Seq(serializedEvent(FilteredPayload), serializedEvent(ordinary)).foreach { event =>
+          persister ! PersistWithAck(event, replyProbe.ref)
+          replyProbe.expectMessage(Done)
+        }
+
+        def checkEnvelopes(envelopes: Seq[EventEnvelope[String]]): Unit = {
+          envelopes.map(_.persistenceId) shouldBe Seq(persistenceId, persistenceId)
+          val observed = envelopes.map(env => (env.sequenceNr, env.filtered, env.eventOption, env.tags))
+          observed shouldBe Seq((1L, true, None, tags), (2L, false, Some(ordinary), tags))
+        }
+
+        val live = Vector(result.expectNext(), result.expectNext())
+        live.map(_.source) shouldBe Vector.fill(2)(EnvelopeOrigin.SourcePubSub)
+        checkEnvelopes(live)
+
+        val stored = query
+          .currentEventsByPersistenceIdTyped[String](persistenceId, 1L, 2L)
+          .runWith(Sink.seq)
+          .futureValue
+        checkEnvelopes(stored)
+      } finally {
+        result.cancel()
+        testKit.stop(persister)
+      }
+    }
+
     "skipPubSubTooFarAhead" in {
       val backtrackingWindow = querySettings.backtrackingWindow.toJava
       val (in, out) =
