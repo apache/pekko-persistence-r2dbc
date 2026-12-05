@@ -241,6 +241,14 @@ supported. The `connection-factory-options-customizer` is not supported with H2.
 
 ### Dropping the schema
 
+@@@ warning
+
+The PostgreSQL and Yugabyte examples below use the same script. It also drops the default
+@ref:[R2DBC Projection](projection.md) offset and management tables, if present. Recreating those tables does not
+restore saved offsets or pause settings. Projections can reprocess data that is still available from their source.
+
+@@@
+
 Postgres:
 : @@snip [drop_tables.sql](/ddl-scripts/drop_tables_postgres.sql)
 
