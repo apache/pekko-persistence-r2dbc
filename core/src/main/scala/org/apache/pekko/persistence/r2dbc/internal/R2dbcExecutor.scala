@@ -14,6 +14,7 @@
 package org.apache.pekko.persistence.r2dbc.internal
 
 import java.util.function.BiConsumer
+import java.util.function.BiFunction
 
 import scala.collection.mutable
 import scala.concurrent.ExecutionContext
@@ -68,11 +69,11 @@ import org.slf4j.Logger
     }
 
   def updateBatchInTx(stmt: Statement)(implicit ec: ExecutionContext): Future[Long] = {
-    val consumer: BiConsumer[Long, java.lang.Long] = (acc, elem) => acc + elem
+    val sum: BiFunction[Long, java.lang.Long, Long] = (total, rows) => total + rows.longValue()
     Flux
       .from[Result](stmt.execute())
       .concatMap(_.getRowsUpdated)
-      .collect(() => 0L, consumer)
+      .reduce(0L, sum)
       .asFuture()
   }
 
