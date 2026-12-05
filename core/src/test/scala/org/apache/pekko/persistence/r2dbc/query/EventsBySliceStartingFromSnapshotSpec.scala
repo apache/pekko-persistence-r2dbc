@@ -56,6 +56,8 @@ object EventsBySliceStartingFromSnapshotSpec {
       ConfigFactory
         .parseString("""
     pekko.persistence.r2dbc.query.start-from-snapshot.enabled = true
+    pekko.persistence.r2dbc.deferred-snapshot-query = ${pekko.persistence.r2dbc.query}
+    pekko.persistence.r2dbc.deferred-snapshot-query.start-from-snapshot.defer-slice-offsets = true
 
     # This test is not using backtracking, so increase behind-current-time to
     # reduce risk of missing events
@@ -78,6 +80,8 @@ class EventsBySliceStartingFromSnapshotSpec
   override def typedSystem: ActorSystem[?] = system
 
   private val query = PersistenceQuery(testKit.system).readJournalFor[R2dbcReadJournal](R2dbcReadJournal.Identifier)
+  private lazy val deferredQuery =
+    PersistenceQuery(testKit.system).readJournalFor[R2dbcReadJournal]("pekko.persistence.r2dbc.deferred-snapshot-query")
 
   // Snapshots of the Persister is string concatenation of the events
   private def expectedSnapshotEvent(seqNr: Long): String = (1L to seqNr).map(i => s"e-$i").mkString("|") + "-snap"
@@ -126,6 +130,94 @@ class EventsBySliceStartingFromSnapshotSpec
       }
 
     s"$queryType eventsBySlicesStartingFromSnapshots" should {
+      "keep uncovered events reachable after resuming from a deferred snapshot offset" in new Setup {
+        val olderPid = PersistenceId.ofUniqueId(nextPid(entityType))
+        val olderSlice = query.sliceForPersistenceId(olderPid.id)
+        val minSlice = math.min(slice, olderSlice)
+        val maxSlice = math.max(slice, olderSlice)
+
+        persister ! PersistWithAck("e-1", probe.ref)
+        probe.expectMessage(Done)
+
+        val start = toTimestampOffset(
+          query
+            .currentEventsBySlices[String](entityType, minSlice, maxSlice, NoOffset)
+            .runWith(Sink.head)
+            .futureValue
+            .offset)
+        start.seen shouldBe Map(persistenceId.id -> 1L)
+
+        val olderPersister = spawn(TestActors.Persister.withSnapshotAck(olderPid, Set.empty, snapshotAckProbe.ref))
+        olderPersister ! PersistWithAck("older-uncovered", probe.ref)
+        probe.expectMessage(Done)
+        val olderTimestamp = query.timestampOf(olderPid.id, 1L).futureValue.get
+
+        persister ! PersistWithAck("e-2-snap", probe.ref)
+        probe.expectMessage(Done)
+        snapshotAckProbe.expectMessage(2L)
+        val snapshotTimestamp = query.timestampOf(persistenceId.id, 2L).futureValue.get
+        olderTimestamp.isAfter(start.timestamp) shouldBe true
+        olderTimestamp.isBefore(snapshotTimestamp) shouldBe true
+
+        persister ! PersistWithAck("e-3", probe.ref)
+        probe.expectMessage(Done)
+        val tailTimestamp = query.timestampOf(persistenceId.id, 3L).futureValue.get
+
+        val legacy = doQuery(entityType, minSlice, maxSlice, start).runWith(Sink.head).futureValue
+        EnvelopeOrigin.fromSnapshot(legacy) shouldBe true
+        toTimestampOffset(legacy.offset).timestamp shouldBe snapshotTimestamp
+
+        val first = doQuery(entityType, minSlice, maxSlice, start, deferredQuery).runWith(sinkProbe).request(1)
+        val checkpoint =
+          try {
+            val snapshot = first.expectNext()
+            EnvelopeOrigin.fromSnapshot(snapshot) shouldBe true
+            snapshot.persistenceId shouldBe persistenceId.id
+            snapshot.event shouldBe expectedSnapshotEvent(2)
+            snapshot.timestamp shouldBe snapshotTimestamp.toEpochMilli
+            val offset = toTimestampOffset(snapshot.offset)
+            offset.timestamp shouldBe start.timestamp
+            offset.seen shouldBe Map(persistenceId.id -> 1L)
+            offset.readTimestamp shouldBe snapshotTimestamp
+            offset
+          } finally first.cancel()
+
+        val resumed = doQuery(entityType, minSlice, maxSlice, checkpoint, deferredQuery).runWith(sinkProbe).request(2)
+        val ordinaryCheckpoint =
+          try {
+            resumed.expectNext().event shouldBe expectedSnapshotEvent(2)
+            val older = resumed.expectNext()
+            older.persistenceId shouldBe olderPid.id
+            older.event shouldBe "older-uncovered"
+            EnvelopeOrigin.fromQuery(older) shouldBe true
+            val offset = toTimestampOffset(older.offset)
+            offset.timestamp shouldBe olderTimestamp
+            offset.seen shouldBe Map(olderPid.id -> 1L)
+            offset
+          } finally resumed.cancel()
+
+        val tail = doQuery(entityType, minSlice, maxSlice, ordinaryCheckpoint, deferredQuery)
+          .runWith(sinkProbe)
+          .request(3)
+        try {
+          val again = tail.expectNext()
+          EnvelopeOrigin.fromSnapshot(again) shouldBe true
+          again.event shouldBe expectedSnapshotEvent(2)
+          val offset = toTimestampOffset(again.offset)
+          offset.timestamp shouldBe olderTimestamp
+          offset.seen shouldBe Map(olderPid.id -> 1L)
+          val next = tail.expectNext()
+          EnvelopeOrigin.fromQuery(next) shouldBe true
+          next.persistenceId shouldBe persistenceId.id
+          next.sequenceNr shouldBe 3L
+          next.event shouldBe "e-3"
+          val tailOffset = toTimestampOffset(next.offset)
+          tailOffset.timestamp shouldBe tailTimestamp
+          tailOffset.seen shouldBe Map(persistenceId.id -> 3L)
+          if (queryType == Current) tail.expectComplete()
+        } finally tail.cancel()
+      }
+
       "return all snapshots and events for NoOffset" in new Setup {
         for (i <- 1 to 20) {
           if (i == 17) {
