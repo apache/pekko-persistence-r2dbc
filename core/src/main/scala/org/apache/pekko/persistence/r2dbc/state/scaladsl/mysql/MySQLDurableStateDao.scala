@@ -55,10 +55,13 @@ private[r2dbc] class MySQLDurableStateDao(
     if (tags.isEmpty) stmt.bindNull(index, classOf[String])
     else stmt.bind(index, MySQLJournalDao.tagsToJson(tags))
 
-  override def selectBucketsSql(minSlice: Int, maxSlice: Int): String = {
+  override def selectBucketsSql(minSlice: Int, maxSlice: Int): String =
+    selectBucketsSql(stateTable, minSlice, maxSlice)
+
+  override protected def selectBucketsSql(table: String, minSlice: Int, maxSlice: Int): String = {
     sql"""
      SELECT CAST(UNIX_TIMESTAMP(db_timestamp) AS SIGNED) / 10 AS bucket, count(*) AS count
-     FROM $stateTable
+     FROM $table
      WHERE entity_type = ?
      AND slice BETWEEN $minSlice AND $maxSlice
      AND db_timestamp >= ? AND db_timestamp <= ?
@@ -67,6 +70,15 @@ private[r2dbc] class MySQLDurableStateDao(
   }
 
   override def stateBySlicesRangeSql(
+      maxDbTimestampParam: Boolean,
+      behindCurrentTime: FiniteDuration,
+      backtracking: Boolean,
+      minSlice: Int,
+      maxSlice: Int): String =
+    stateBySlicesRangeSql(stateTable, maxDbTimestampParam, behindCurrentTime, backtracking, minSlice, maxSlice)
+
+  override protected def stateBySlicesRangeSql(
+      table: String,
       maxDbTimestampParam: Boolean,
       behindCurrentTime: FiniteDuration,
       backtracking: Boolean,
@@ -89,7 +101,7 @@ private[r2dbc] class MySQLDurableStateDao(
 
     sql"""
       $selectColumns
-      FROM $stateTable
+      FROM $table
       WHERE entity_type = ?
       AND slice BETWEEN $minSlice AND $maxSlice
       AND db_timestamp >= ? $maxDbTimestampParamCondition $behindCurrentTimeIntervalCondition

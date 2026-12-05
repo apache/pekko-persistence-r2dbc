@@ -51,9 +51,12 @@ private[r2dbc] class H2DurableStateDao(
     H2Utils.timestampLiteral(InstantFactory.nowStrictlyIncreasing())
 
   override def selectBucketsSql(minSlice: Int, maxSlice: Int): String =
+    selectBucketsSql(stateTable, minSlice, maxSlice)
+
+  override protected def selectBucketsSql(table: String, minSlice: Int, maxSlice: Int): String =
     sql"""
      SELECT CAST(EXTRACT(EPOCH FROM db_timestamp) AS BIGINT) / 10 AS bucket, count(*) AS count
-     FROM $stateTable
+     FROM $table
      WHERE entity_type = ?
      AND slice BETWEEN $minSlice AND $maxSlice
      AND db_timestamp >= ? AND db_timestamp <= ?
@@ -61,6 +64,15 @@ private[r2dbc] class H2DurableStateDao(
      """
 
   override def stateBySlicesRangeSql(
+      maxDbTimestampParam: Boolean,
+      behindCurrentTime: FiniteDuration,
+      backtracking: Boolean,
+      minSlice: Int,
+      maxSlice: Int): String =
+    stateBySlicesRangeSql(stateTable, maxDbTimestampParam, behindCurrentTime, backtracking, minSlice, maxSlice)
+
+  override protected def stateBySlicesRangeSql(
+      table: String,
       maxDbTimestampParam: Boolean,
       behindCurrentTime: FiniteDuration,
       backtracking: Boolean,
@@ -83,7 +95,7 @@ private[r2dbc] class H2DurableStateDao(
 
     sql"""
       $selectColumns
-      FROM $stateTable
+      FROM $table
       WHERE entity_type = ?
       AND slice BETWEEN $minSlice AND $maxSlice
       AND db_timestamp >= ? $maxDbTimestampParamCondition $behindCurrentTimeIntervalCondition
