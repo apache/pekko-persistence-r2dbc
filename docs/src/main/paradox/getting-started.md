@@ -54,7 +54,7 @@ Start with:
 
 Postgres:
 : ```
-docker compose -f docker/docker-compose-postgres.yml up
+docker compose -f docker/docker-compose-postgres.yml up --wait
 ```
 
 Yugabyte:
@@ -76,12 +76,15 @@ Postgres JSONB:
 Yugabyte:
 : @@snip [create_tables.sql](/ddl-scripts/create_tables_yugabyte.sql)
 
-The ddl script can be run in Docker with:
+The DDL scripts can be run in Docker. For PostgreSQL, wait for Compose to report the database as healthy before applying the schema:
 
 Postgres:
 : ```
-docker exec -i docker-postgres-db-1 psql -U postgres -t < ddl-scripts/create_tables_postgres.sql
+docker compose -f docker/docker-compose-postgres.yml exec -T postgres-db \
+  psql -U postgres -v ON_ERROR_STOP=1 < ddl-scripts/create_tables_postgres.sql
 ```
+
+For JSONB payloads, use `ddl-scripts/create_tables_postgres_jsonb.sql` instead.
 
 Yugabyte:
 : ```
