@@ -13,6 +13,10 @@
 
 package org.apache.pekko.persistence.r2dbc.query
 
+import java.time.Instant
+
+import scala.concurrent.duration._
+
 import org.apache.pekko
 import pekko.Done
 import pekko.NotUsed
@@ -23,14 +27,17 @@ import pekko.actor.typed.ActorSystem
 import pekko.persistence.query.NoOffset
 import pekko.persistence.query.Offset
 import pekko.persistence.query.PersistenceQuery
+import pekko.persistence.query.TimestampOffset
 import pekko.persistence.query.TimestampOffset.toTimestampOffset
 import pekko.persistence.query.typed.EventEnvelope
+import pekko.persistence.r2dbc.Dialect
 import pekko.persistence.r2dbc.TestActors
 import pekko.persistence.r2dbc.TestActors.Persister
 import pekko.persistence.r2dbc.TestActors.Persister.PersistWithAck
 import pekko.persistence.r2dbc.TestConfig
 import pekko.persistence.r2dbc.TestData
 import pekko.persistence.r2dbc.TestDbLifecycle
+import pekko.persistence.r2dbc.cleanup.scaladsl.EventSourcedCleanup
 import pekko.persistence.r2dbc.internal.EnvelopeOrigin
 import pekko.persistence.r2dbc.query.javadsl.{ R2dbcReadJournal => JavadslR2dbcReadJournal }
 import pekko.persistence.r2dbc.query.scaladsl.R2dbcReadJournal
@@ -40,6 +47,8 @@ import pekko.stream.scaladsl.Source
 import pekko.stream.testkit.TestSubscriber
 import pekko.stream.testkit.scaladsl.TestSink
 
+import org.scalatest.time.Millis
+import org.scalatest.time.Span
 import org.scalatest.wordspec.AnyWordSpecLike
 
 import com.typesafe.config.Config
@@ -64,6 +73,18 @@ object EventsBySliceStartingFromSnapshotSpec {
     pekko.persistence.r2dbc.query.behind-current-time = 500 millis
 
     pekko.persistence.r2dbc.journal.publish-events = off
+
+    pekko.persistence.r2dbc.retained-snapshot-query = ${pekko.persistence.r2dbc.query}
+    pekko.persistence.r2dbc.retained-snapshot-query {
+      start-from-snapshot.defer-slice-offsets = true
+      behind-current-time = 0 millis
+      refresh-interval = 50 millis
+      backtracking {
+        enabled = on
+        window = 2 minutes
+        behind-current-time = 0 millis
+      }
+    }
     """)
         .withFallback(TestConfig.backtrackingDisabledConfig)
         .withFallback(TestConfig.unresolvedConfig))
@@ -82,6 +103,8 @@ class EventsBySliceStartingFromSnapshotSpec
   private val query = PersistenceQuery(testKit.system).readJournalFor[R2dbcReadJournal](R2dbcReadJournal.Identifier)
   private lazy val deferredQuery =
     PersistenceQuery(testKit.system).readJournalFor[R2dbcReadJournal]("pekko.persistence.r2dbc.deferred-snapshot-query")
+  private lazy val retainedSnapshotQuery =
+    PersistenceQuery(testKit.system).readJournalFor[R2dbcReadJournal]("pekko.persistence.r2dbc.retained-snapshot-query")
 
   // Snapshots of the Persister is string concatenation of the events
   private def expectedSnapshotEvent(seqNr: Long): String = (1L to seqNr).map(i => s"e-$i").mkString("|") + "-snap"
@@ -94,6 +117,148 @@ class EventsBySliceStartingFromSnapshotSpec
     val persister = spawn(TestActors.Persister.withSnapshotAck(persistenceId, Set.empty, snapshotAckProbe.ref))
     val probe = createTestProbe[Done]()
     val sinkProbe = TestSink[EventEnvelope[String]]()(system.classicSystem)
+  }
+
+  private class RetainedSnapshotSetup extends Setup {
+    private val streamTimeout = 10.seconds
+    private val resultTimeout = timeout(Span((streamTimeout + 2.seconds).toMillis, Millis))
+
+    persist(persister, "checkpoint-snap")
+    snapshotAckProbe.expectMessage(1L)
+    val snapshotTimestamp: Instant = retainedSnapshotQuery.timestampOf(persistenceId.id, 1L)
+      .futureValue(resultTimeout)
+      .getOrElse(fail("The event that triggered the snapshot was not persisted"))
+
+    private def persist(actor: ActorRef[Persister.Command], event: String): Unit = {
+      actor ! PersistWithAck(event, probe.ref)
+      probe.expectMessage(Done)
+    }
+
+    def persistSuccessor(): Unit = persist(persister, "successor")
+
+    def cleanupThroughSnapshot(): Unit = {
+      testKit.stop(persister)
+      new EventSourcedCleanup(system).cleanupBeforeSnapshot(persistenceId.id).futureValue(resultTimeout) shouldBe Done
+      retainedSnapshotQuery.timestampOf(persistenceId.id, 1L).futureValue(resultTimeout) shouldBe None
+    }
+
+    def ageSuccessor(timestamp: Instant): Unit = {
+      // Age the already persisted fixture row, not the snapshot, independently of the test clock.
+      r2dbcExecutor
+        .updateOne("age the retained successor") { connection =>
+          connection
+            .createStatement(TestConfig.dialectSql(
+              s"UPDATE ${journalSettings.journalTableWithSchema} SET db_timestamp = ? WHERE persistence_id = ? AND seq_nr = ?"))
+            .bind(0, timestamp)
+            .bind(1, persistenceId.id)
+            .bind(2, 2L)
+        }
+        .futureValue(resultTimeout) shouldBe 1L
+      retainedSnapshotQuery.timestampOf(persistenceId.id, 2L).futureValue(resultTimeout) shouldBe Some(timestamp)
+    }
+
+    def currentEvents(): Seq[EventEnvelope[String]] =
+      retainedSnapshotQuery
+        .currentEventsBySlicesStartingFromSnapshots[String, String](entityType, slice, slice, NoOffset, identity)
+        .completionTimeout(streamTimeout)
+        .runWith(Sink.seq)
+        .futureValue(resultTimeout)
+
+    private def live(offset: Offset): Source[EventEnvelope[String], NotUsed] =
+      retainedSnapshotQuery
+        .eventsBySlicesStartingFromSnapshots[String, String](entityType, slice, slice, offset, identity)
+        .completionTimeout(streamTimeout)
+
+    def readCheckpoint(): EventEnvelope[String] =
+      // Sink.head cancels delivery after the first envelope, so no event after the checkpoint was processed.
+      live(NoOffset).runWith(Sink.head).futureValue(resultTimeout)
+
+    def liveThroughTail(offset: Offset): Seq[EventEnvelope[String]] = {
+      val tailId = Iterator
+        .continually(nextPid(entityType))
+        .take(32 * persistenceExt.numberOfSlices)
+        .find(id => retainedSnapshotQuery.sliceForPersistenceId(id) == slice)
+        .map(PersistenceId.ofUniqueId(_))
+        .getOrElse(fail("Could not create an independent persistence ID in the snapshot slice"))
+      def isTail(envelope: EventEnvelope[String]): Boolean =
+        envelope.persistenceId == tailId.id && envelope.sequenceNr == 1L && envelope.eventOption.contains("tail")
+
+      val result =
+        live(offset).takeWhile(envelope => !isTail(envelope), inclusive = true).runWith(Sink.seq)
+      persist(spawn(TestActors.Persister(tailId)), "tail")
+      val envelopes = result.futureValue(resultTimeout)
+      withClue("The live query never reached the independently committed tail: ") {
+        envelopes.lastOption.exists(isTail) shouldBe true
+      }
+      envelopes
+    }
+
+    def expectSnapshot(envelope: EventEnvelope[String]): Unit = {
+      envelope.persistenceId shouldBe persistenceId.id
+      envelope.sequenceNr shouldBe 1L
+      EnvelopeOrigin.fromSnapshot(envelope) shouldBe true
+      envelope.timestamp shouldBe snapshotTimestamp.toEpochMilli
+      envelope.event shouldBe "checkpoint-snap"
+    }
+
+    def expectSuccessor(envelope: EventEnvelope[String], timestamp: Instant): Unit = {
+      envelope.persistenceId shouldBe persistenceId.id
+      envelope.sequenceNr shouldBe 2L
+      envelope.timestamp shouldBe timestamp.toEpochMilli
+      val payload =
+        if (EnvelopeOrigin.fromBacktracking(envelope)) {
+          // Only look up an omitted backtracking payload after observing the exact source envelope.
+          envelope.eventOption.orElse(
+            retainedSnapshotQuery.loadEnvelope[String](envelope.persistenceId, envelope.sequenceNr)
+              .futureValue(resultTimeout).eventOption)
+        } else {
+          EnvelopeOrigin.fromQuery(envelope) shouldBe true
+          envelope.eventOption
+        }
+      payload shouldBe Some("successor")
+    }
+  }
+
+  "eventsBySlicesStartingFromSnapshots after snapshot trigger cleanup" should {
+    "emit the retained snapshot without its triggering journal event" in new RetainedSnapshotSetup {
+      cleanupThroughSnapshot()
+      val current = currentEvents()
+      val live = liveThroughTail(NoOffset).filter(_.persistenceId == persistenceId.id)
+      for (envelopes <- Seq(current, live)) {
+        envelopes.size shouldBe 1
+        expectSnapshot(envelopes.head)
+      }
+    }
+
+    // This fixture deliberately inverts timestamps, which is outside the contract of a monotonic journal.
+    if (TestConfig.dialect == Dialect.Postgres && !journalSettings.dbTimestampMonotonicIncreasing) {
+      "resume with the retained later sequence even when it has an earlier timestamp" in new RetainedSnapshotSetup {
+        persistSuccessor()
+        cleanupThroughSnapshot()
+        // Older than the configured two-minute backtracking window.
+        val successorTimestamp = snapshotTimestamp.minusSeconds(600)
+        ageSuccessor(successorTimestamp)
+
+        val current = currentEvents()
+        current.size shouldBe 2
+        expectSnapshot(current.head)
+        EnvelopeOrigin.fromQuery(current(1)) shouldBe true
+        expectSuccessor(current(1), successorTimestamp)
+
+        val snapshot = readCheckpoint()
+        expectSnapshot(snapshot)
+        val resumed = liveThroughTail(snapshot.offset)
+        val successor = resumed.find(env => env.persistenceId == persistenceId.id && env.sequenceNr == 2L)
+          .getOrElse(fail(s"Retained successor ${persistenceId.id}/2 not delivered after resuming from the snapshot"))
+        expectSuccessor(successor, successorTimestamp)
+
+        // Assert these after delivery so the baseline fails specifically because it loses an event.
+        val checkpoint = toTimestampOffset(snapshot.offset)
+        checkpoint.timestamp shouldBe TimestampOffset.Zero.timestamp
+        checkpoint.seen shouldBe Map.empty[String, Long]
+        checkpoint.readTimestamp shouldBe snapshotTimestamp
+      }
+    }
   }
 
   List[QueryType](Current, Live).foreach { queryType =>
