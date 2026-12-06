@@ -412,15 +412,30 @@ final class R2dbcReadJournal(system: ExtendedActorSystem, config: Config, cfgPat
       .map { env =>
         env.eventOption match {
           case Some(se: SerializedEvent) =>
-            env.withEvent(deserializeEvent(se))
+            val event = deserializeEvent(se)
+            if (event eq FilteredPayload)
+              new EventEnvelope[Event](
+                env.offset,
+                env.persistenceId,
+                env.sequenceNr,
+                None,
+                env.timestamp,
+                env.eventMetadata,
+                env.entityType,
+                env.slice,
+                filtered = true,
+                source = env.source,
+                tags = env.tags)
+            else
+              env.withEvent(event.asInstanceOf[Event])
           case _ => env
         }
       }
       .mapMaterializedValue(_ => NotUsed)
   }
 
-  private def deserializeEvent[Event](se: SerializedEvent): Event =
-    serialization.deserialize(se.bytes, se.serializerId, se.serializerManifest).get.asInstanceOf[Event]
+  private def deserializeEvent(se: SerializedEvent): AnyRef =
+    serialization.deserialize(se.bytes, se.serializerId, se.serializerManifest).get
 
   private def mergeDbAndPubSubSources[Event](
       dbSource: Source[EventEnvelope[Event], NotUsed],
