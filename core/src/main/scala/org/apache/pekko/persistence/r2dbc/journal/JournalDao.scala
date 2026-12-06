@@ -26,6 +26,7 @@ import io.r2dbc.spi.Statement
 import org.apache.pekko
 import pekko.actor.typed.ActorSystem
 import pekko.annotation.InternalApi
+import pekko.persistence.FilteredPayload
 import pekko.persistence.Persistence
 import pekko.persistence.r2dbc.ConnectionFactoryProvider
 import pekko.persistence.r2dbc.ConnectionFactorySettings
@@ -45,7 +46,10 @@ import pekko.persistence.r2dbc.internal.mariadb.MariaDBConnections
 import pekko.persistence.r2dbc.journal.h2.H2JournalDao
 import pekko.persistence.r2dbc.journal.mysql.MySQLJournalDao
 import pekko.persistence.r2dbc.journal.oracle.OracleJournalDao
+import pekko.persistence.serialization.FilteredPayloadSerializer
 import pekko.persistence.typed.PersistenceId
+import pekko.serialization.SerializationExtension
+import pekko.serialization.Serializers
 
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
@@ -149,6 +153,13 @@ private[r2dbc] class JournalDao(val settings: JournalSettings, connectionFactory
   protected val journalTable: String = settings.journalTableWithSchema
   protected implicit val journalPayloadCodec: PayloadCodec = settings.journalPayloadCodec
 
+  private lazy val builtInFilteredPayloadKey: Option[(Int, String)] =
+    SerializationExtension(system).findSerializerFor(FilteredPayload) match {
+      case serializer: FilteredPayloadSerializer =>
+        Some(serializer.identifier -> Serializers.manifestFor(serializer, FilteredPayload))
+      case _ => None
+    }
+
   protected def bindTagsForWrite(stmt: Statement, tags: Set[String], index: Int): Statement =
     if (tags.isEmpty) stmt.bindNull(index, classOf[Array[String]])
     else stmt.bind(index, tags.toArray)
@@ -222,6 +233,17 @@ private[r2dbc] class JournalDao(val settings: JournalSettings, connectionFactory
     val useTimestampFromDb = events.head.dbTimestamp == Instant.EPOCH
 
     def bind(stmt: Statement, write: SerializedJournalRow): Statement = {
+      val payload = write.payload.get
+      // The built-in filtered marker has no bytes and is decoded from the manifest alone.
+      // JSON needs a value in the payload column, but keep that serializer id and manifest unchanged.
+      val payloadToBind =
+        if (payload.length == 0 && (journalPayloadCodec eq PayloadCodec.JsonCodec) &&
+          builtInFilteredPayloadKey.exists { case (id, manifest) =>
+            id == write.serId && manifest == write.serManifest
+          })
+          journalPayloadCodec.nonePayload
+        else payload
+
       stmt
         .bind(0, write.slice)
         .bind(1, write.entityType)
@@ -231,7 +253,7 @@ private[r2dbc] class JournalDao(val settings: JournalSettings, connectionFactory
         .bind(5, "") // FIXME event adapter
         .bind(6, write.serId)
         .bind(7, write.serManifest)
-        .bindPayload(8, write.payload.get)
+        .bindPayload(8, payloadToBind)
 
       bindTagsForWrite(stmt, write.tags, 9)
 
