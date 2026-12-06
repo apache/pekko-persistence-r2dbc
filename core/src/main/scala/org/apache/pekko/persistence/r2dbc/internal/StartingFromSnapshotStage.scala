@@ -18,7 +18,6 @@ import java.time.Instant
 import org.apache.pekko
 import pekko.NotUsed
 import pekko.annotation.InternalApi
-import pekko.persistence.query.TimestampOffset
 import pekko.persistence.query.TimestampOffset.toTimestampOffset
 import pekko.persistence.query.typed.EventEnvelope
 import pekko.stream.Attributes
@@ -36,8 +35,7 @@ import pekko.stream.stage.OutHandler
  */
 @InternalApi private[r2dbc] class StartingFromSnapshotStage[Event](
     snapshotSource: Source[EventEnvelope[Event], NotUsed],
-    primarySource: Map[String, (Long, Instant)] => Source[EventEnvelope[Event], NotUsed],
-    deferredSnapshotOffset: Option[TimestampOffset])
+    primarySource: Map[String, (Long, Instant)] => Source[EventEnvelope[Event], NotUsed])
     extends GraphStage[SourceShape[EventEnvelope[Event]]] {
 
   val out: Outlet[EventEnvelope[Event]] = Outlet("out")
@@ -72,29 +70,9 @@ import pekko.stream.stage.OutHandler
 
         override def onPush(): Unit = {
           val env = subSink.grab()
-          val rawOffset = toTimestampOffset(env.offset)
-          snapshotOffsets = snapshotOffsets.updated(env.persistenceId, env.sequenceNr -> rawOffset.timestamp)
-          deferredSnapshotOffset match {
-            case None =>
-              push(out, env)
-            case Some(checkpoint) =>
-              // Preserve the original snapshot offset's readTimestamp.
-              // Defer only the consumer-visible checkpoint until the ordinary DB event phase.
-              push(
-                out,
-                new EventEnvelope[Event](
-                  checkpoint.copy(readTimestamp = rawOffset.readTimestamp),
-                  env.persistenceId,
-                  env.sequenceNr,
-                  env.eventOption,
-                  env.timestamp,
-                  env.eventMetadata,
-                  env.entityType,
-                  env.slice,
-                  env.filtered,
-                  env.source,
-                  env.tags))
-          }
+          snapshotOffsets =
+            snapshotOffsets.updated(env.persistenceId, env.sequenceNr -> toTimestampOffset(env.offset).timestamp)
+          push(out, env)
         }
 
         override def onUpstreamFinish(): Unit = {

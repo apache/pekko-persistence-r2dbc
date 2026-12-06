@@ -14,13 +14,17 @@
 package org.apache.pekko.persistence.r2dbc.query.scaladsl
 
 import java.time.Instant
+import java.util.UUID
 
 import scala.concurrent.ExecutionContext
 import scala.concurrent.Future
 import scala.concurrent.duration.Duration
 import scala.concurrent.duration.FiniteDuration
 
+import io.r2dbc.spi.Connection
 import io.r2dbc.spi.ConnectionFactory
+import io.r2dbc.spi.Row
+import io.r2dbc.spi.Statement
 
 import org.apache.pekko
 import pekko.NotUsed
@@ -48,6 +52,7 @@ import pekko.persistence.r2dbc.journal.JournalDao.SerializedJournalRow
 import pekko.persistence.r2dbc.query.scaladsl.h2.H2QueryDao
 import pekko.persistence.r2dbc.query.scaladsl.mysql.MySQLQueryDao
 import pekko.persistence.r2dbc.query.scaladsl.oracle.OracleQueryDao
+import pekko.persistence.r2dbc.snapshot.PinnedSnapshotBootstrap
 import pekko.persistence.typed.PersistenceId
 import pekko.stream.scaladsl.Source
 
@@ -62,6 +67,31 @@ object QueryDao {
   private def setFromDb[T](array: Array[T]): Set[T] = array match {
     case null    => Set.empty[T]
     case entries => entries.toSet
+  }
+
+  /** PostgreSQL local prototype. Normal query construction and SQL do not change. */
+  private[r2dbc] def forPinnedSnapshots(
+      settings: QuerySettings,
+      config: Config,
+      generation: UUID)(implicit system: ActorSystem[?], ec: ExecutionContext): QueryDao = {
+    require(settings.dialect == Dialect.Postgres, "Pinned snapshot prototype requires PostgreSQL")
+    val connectionFactoryConfig = config.withFallback(system.settings.config).getConfig(settings.useConnectionFactory)
+    val factory = ConnectionFactoryProvider(system).connectionFactoryFor(settings.useConnectionFactory, config)
+    val closeCallsExceeding = ConnectionFactorySettings.closeCallsExceeding(connectionFactoryConfig)
+    val rows = PinnedSnapshotBootstrap.tableName(settings.schema, PinnedSnapshotBootstrap.rowTable)
+    new QueryDao(settings, factory, closeCallsExceeding) {
+      override protected val pinnedSliceGeneration: Option[UUID] = Some(generation)
+
+      override protected def sliceExtraCondition: String =
+        s""" AND NOT EXISTS (SELECT 1 FROM $rows pinned
+           |WHERE pinned.generation = ? AND pinned.persistence_id = $journalTable.persistence_id
+           |  AND pinned.seq_nr >= $journalTable.seq_nr)""".stripMargin
+
+      // Coverage is fixed for the generation, but uncovered journal rows can be removed by regular retention.
+      override def countBucketsMayChange: Boolean = true
+
+      override def replaceBucketEstimatesOnRefresh: Boolean = true
+    }
   }
 
   def fromConfig(
@@ -123,6 +153,37 @@ private[r2dbc] class QueryDao(val settings: QuerySettings, connectionFactory: Co
 
   protected def entityTypeCondition: String = "entity_type = ?"
 
+  protected def sliceExtraCondition: String = ""
+  protected def pinnedSliceGeneration: Option[UUID] = None
+
+  private def bindSliceLimit(statement: Statement, bindIndex: Int, limit: Int): Statement =
+    pinnedSliceGeneration match {
+      case None             => statement.bind(bindIndex, limit)
+      case Some(generation) => statement.bind(bindIndex, generation).bind(bindIndex + 1, limit)
+    }
+
+  // A missing generation must fail the live source, never turn "not covered" into a match for every journal row.
+  // Hold the generation against retirement through the complete page read, including count and empty pages.
+  private def selectSlicePage[A](label: String)(
+      statement: Connection => Statement,
+      decode: Row => A): Future[IndexedSeq[A]] =
+    pinnedSliceGeneration match {
+      case None             => r2dbcExecutor.select(label)(statement, decode)
+      case Some(generation) =>
+        val generations = PinnedSnapshotBootstrap.tableName(settings.schema, PinnedSnapshotBootstrap.generationTable)
+        r2dbcExecutor.withConnection(label) { connection =>
+          val guard = connection.createStatement(
+            s"SELECT generation FROM $generations WHERE generation = $$1 AND acknowledged = total FOR SHARE")
+            .bind(0, generation)
+          R2dbcExecutor.selectOneInTx(guard, _.get(0, classOf[UUID])).flatMap {
+            case Some(_) => R2dbcExecutor.selectInTx(statement(connection), decode)
+            case None    =>
+              Future.failed(
+                new IllegalStateException(s"Unknown or unacknowledged pinned snapshot generation: $generation"))
+          }
+        }
+    }
+
   protected def toDbTimestampParamCondition(toDbTimestampParam: Boolean): String =
     if (toDbTimestampParam) "AND db_timestamp <= ?" else ""
 
@@ -144,7 +205,7 @@ private[r2dbc] class QueryDao(val settings: QuerySettings, connectionFactory: Co
       AND ${sliceCondition(minSlice, maxSlice)}
       AND db_timestamp >= ? ${toDbTimestampParamCondition(toDbTimestampParam)} ${behindCurrentTimeIntervalCondition(
         behindCurrentTime)}
-      AND deleted = false
+      AND deleted = false$sliceExtraCondition
       ORDER BY db_timestamp, seq_nr
       LIMIT ?"""
 
@@ -162,7 +223,7 @@ private[r2dbc] class QueryDao(val settings: QuerySettings, connectionFactory: Co
       WHERE $entityTypeCondition
       AND ${sliceCondition(minSlice, maxSlice)}
       AND db_timestamp >= ? AND db_timestamp <= ?
-      AND deleted = false
+      AND deleted = false$sliceExtraCondition
       GROUP BY bucket ORDER BY bucket LIMIT ?
       """
   }
@@ -210,7 +271,7 @@ private[r2dbc] class QueryDao(val settings: QuerySettings, connectionFactory: Co
       toTimestamp: Option[Instant],
       behindCurrentTime: FiniteDuration,
       backtracking: Boolean): Source[SerializedJournalRow, NotUsed] = {
-    val result = r2dbcExecutor.select(s"select eventsBySlices [$minSlice - $maxSlice]")(
+    val result = selectSlicePage(s"select eventsBySlices [$minSlice - $maxSlice]")(
       connection => {
         val stmt = connection
           .createStatement(
@@ -224,10 +285,9 @@ private[r2dbc] class QueryDao(val settings: QuerySettings, connectionFactory: Co
           .bind(1, fromTimestamp)
         toTimestamp match {
           case Some(until) =>
-            stmt.bind(2, until)
-            stmt.bind(3, settings.bufferSize)
+            bindSliceLimit(stmt.bind(2, until), 3, settings.bufferSize)
           case None =>
-            stmt.bind(2, settings.bufferSize)
+            bindSliceLimit(stmt, 2, settings.bufferSize)
         }
         stmt
       },
@@ -287,14 +347,17 @@ private[r2dbc] class QueryDao(val settings: QuerySettings, connectionFactory: Co
       }
     }
 
-    val result = r2dbcExecutor.select(s"select bucket counts [$minSlice - $maxSlice]")(
-      connection =>
-        connection
+    val result = selectSlicePage(s"select bucket counts [$minSlice - $maxSlice]")(
+      connection => {
+        // Estimates and actual page queries must see the same scope. Counting covered rows could cap every query
+        // before the first surviving event, and an empty result does not advance the BySliceQuery offset.
+        val stmt = connection
           .createStatement(selectBucketsSql(minSlice, maxSlice))
           .bind(0, entityType)
           .bind(1, fromTimestamp)
           .bind(2, toTimestamp)
-          .bind(3, limit),
+        bindSliceLimit(stmt, 3, limit)
+      },
       row => {
         val bucketStartEpochSeconds = row.get[java.lang.Long]("bucket", classOf[java.lang.Long]) * 10
         val count = row.get[java.lang.Long]("count", classOf[java.lang.Long])

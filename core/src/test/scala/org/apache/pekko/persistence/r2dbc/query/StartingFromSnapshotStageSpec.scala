@@ -67,7 +67,7 @@ class StartingFromSnapshotStageSpec extends ScalaTestWithActorTestKit with AnyWo
   "StartingFromSnapshotStage" must {
     "emit envelopes from snapshots and then from primary" in {
       val source =
-        Source.fromGraph(new StartingFromSnapshotStage(Source(snapshotEnvelopes), _ => Source(primaryEnvelopes), None))
+        Source.fromGraph(new StartingFromSnapshotStage(Source(snapshotEnvelopes), _ => Source(primaryEnvelopes)))
 
       val probe = source.runWith(TestSink())
       probe.request(100)
@@ -92,8 +92,7 @@ class StartingFromSnapshotStageSpec extends ScalaTestWithActorTestKit with AnyWo
                   .toVector
                   .sortBy(_.persistenceId)
               Source(moreEnvelopes)
-            },
-            None))
+            }))
 
       val probe = source.runWith(TestSink())
       probe.request(100)
@@ -106,7 +105,7 @@ class StartingFromSnapshotStageSpec extends ScalaTestWithActorTestKit with AnyWo
     "fail if snapshots fail" in {
       val source =
         Source.fromGraph(
-          new StartingFromSnapshotStage(Source.failed(TestException("err")), _ => Source(primaryEnvelopes), None))
+          new StartingFromSnapshotStage(Source.failed(TestException("err")), _ => Source(primaryEnvelopes)))
 
       val probe = source.runWith(TestSink())
       probe.request(100)
@@ -115,7 +114,7 @@ class StartingFromSnapshotStageSpec extends ScalaTestWithActorTestKit with AnyWo
 
     "fail if primary fail" in {
       val source =
-        Source.fromGraph(new StartingFromSnapshotStage(Source.empty, _ => Source.failed(TestException("err")), None))
+        Source.fromGraph(new StartingFromSnapshotStage(Source.empty, _ => Source.failed(TestException("err"))))
 
       val probe = source.runWith(TestSink())
       probe.request(100)

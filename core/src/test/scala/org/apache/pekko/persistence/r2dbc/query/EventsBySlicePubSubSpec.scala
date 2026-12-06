@@ -73,14 +73,8 @@ object EventsBySlicePubSubSpec {
         throughput-collect-interval = 1 second
       }
 
-      # no recent events from the default live database query, only via pub-sub
+      # no events from database query, only via pub-sub
       behind-current-time = 5 minutes
-
-      query.start-from-snapshot.enabled = true
-      deferred-query = ${pekko.persistence.r2dbc.query}
-      deferred-query.start-from-snapshot.defer-slice-offsets = true
-      prompt-deferred-query = ${pekko.persistence.r2dbc.deferred-query}
-      prompt-deferred-query.behind-current-time = 0s
     }
     pekko.actor.testkit.typed.filter-leeway = 20.seconds
     """)
@@ -154,83 +148,6 @@ class EventsBySlicePubSubSpec
   private val envB2 = createEnvelope(pidB, 2L, "b2", now.plusMillis(4))
 
   "EventsBySlices pub-sub" should {
-
-    "use the database after deferred snapshots without disabling ordinary or legacy pub-sub" in {
-      val queries = PersistenceQuery(testKit.system)
-      val slow = queries.readJournalFor[R2dbcReadJournal]("pekko.persistence.r2dbc.deferred-query")
-      val prompt = queries.readJournalFor[R2dbcReadJournal]("pekko.persistence.r2dbc.prompt-deferred-query")
-      val entityType = nextEntityType()
-      val pid = PersistenceId.ofUniqueId(nextPid(entityType))
-      val slice = query.sliceForPersistenceId(pid.id)
-      val ack = createTestProbe[Done]()
-      val snapshotAck = createTestProbe[Long]()
-      val delivery = TestSink[EventEnvelope[String]]()(system.classicSystem)
-      val topic = PubSub(typedSystem).eventTopic[String](entityType, slice)
-      val stats = createTestProbe[TopicImpl.TopicStats]()
-
-      def subscribers(): Int = {
-        topic ! TopicImpl.GetTopicStats(stats.ref)
-        stats.receiveMessage().localSubscriberCount
-      }
-
-      def snapshots(q: R2dbcReadJournal) =
-        q.eventsBySlicesStartingFromSnapshots[String, String](entityType, slice, slice, NoOffset, snap => snap)
-          .runWith(delivery)
-          .request(3)
-
-      def check(env: EventEnvelope[String], seqNr: Long, event: String, origin: String): Unit = {
-        env.persistenceId shouldBe pid.id
-        env.sequenceNr shouldBe seqNr
-        env.event shouldBe event
-        env.source shouldBe origin
-      }
-
-      val actor = spawn(TestActors.Persister.withSnapshotAck(pid, Set.empty, snapshotAck.ref))
-      try {
-        actor ! PersistWithAck("one-snap", ack.ref)
-        ack.expectMessage(Done)
-        snapshotAck.expectMessage(1L)
-        val snapshotTimestamp = query.timestampOf(pid.id, 1L).futureValue.get
-
-        actor ! PersistWithAck("stored-fence", ack.ref)
-        ack.expectMessage(Done)
-
-        val deferred = snapshots(prompt)
-        try {
-          val snapshot = deferred.expectNext()
-          check(snapshot, 1L, "one-snap", EnvelopeOrigin.SourceSnapshot)
-          val offset = TimestampOffset.toTimestampOffset(snapshot.offset)
-          offset.timestamp shouldBe Instant.EPOCH
-          offset.seen shouldBe empty
-          offset.readTimestamp shouldBe snapshotTimestamp
-          snapshot.timestamp shouldBe snapshotTimestamp.toEpochMilli
-
-          // This row was already committed before subscription. Receiving it proves the primary source is materialized.
-          check(deferred.expectNext(), 2L, "stored-fence", EnvelopeOrigin.SourceQuery)
-          subscribers() shouldBe 0
-
-          val legacy = snapshots(query)
-          try {
-            val legacySnapshot = legacy.expectNext()
-            check(legacySnapshot, 1L, "one-snap", EnvelopeOrigin.SourceSnapshot)
-            TimestampOffset.toTimestampOffset(legacySnapshot.offset).timestamp shouldBe snapshotTimestamp
-
-            val ordinary = slow.eventsBySlices[String](entityType, slice, slice, NoOffset).runWith(delivery).request(1)
-            try {
-              eventually { subscribers() shouldBe 2 }
-
-              // These controls lag the DB by five minutes; both must actually see the new journal publication.
-              actor ! PersistWithAck("after-handoff", ack.ref)
-              ack.expectMessage(Done)
-              check(legacy.expectNext(), 3L, "after-handoff", EnvelopeOrigin.SourcePubSub)
-              check(ordinary.expectNext(), 3L, "after-handoff", EnvelopeOrigin.SourcePubSub)
-              check(deferred.expectNext(), 3L, "after-handoff", EnvelopeOrigin.SourceQuery)
-              subscribers() shouldBe 2
-            } finally ordinary.cancel()
-          } finally legacy.cancel()
-        } finally deferred.cancel()
-      } finally testKit.stop(actor)
-    }
 
     "publish new events" in new Setup {
       system.settings.config.getBoolean("pekko.persistence.r2dbc.journal.publish-events") shouldBe true

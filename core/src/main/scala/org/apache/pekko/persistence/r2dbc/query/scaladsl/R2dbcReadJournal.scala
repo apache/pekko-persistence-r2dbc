@@ -15,9 +15,12 @@ package org.apache.pekko.persistence.r2dbc.query.scaladsl
 
 import java.time.Instant
 import java.time.{ Duration => JDuration }
+import java.util.UUID
 
 import scala.collection.mutable
 import scala.concurrent.Future
+import scala.concurrent.duration.Duration
+import scala.concurrent.duration.DurationInt
 import scala.concurrent.duration.FiniteDuration
 import scala.jdk.DurationConverters._
 
@@ -49,13 +52,25 @@ import pekko.persistence.query.typed.scaladsl.{
   LoadEventQuery
 }
 import pekko.persistence.query.{ EventEnvelope => ClassicEventEnvelope }
+import pekko.persistence.r2dbc.ConnectionFactoryProvider
+import pekko.persistence.r2dbc.ConnectionFactorySettings
+import pekko.persistence.r2dbc.Dialect
 import pekko.persistence.r2dbc.QuerySettings
 import pekko.persistence.r2dbc.internal.BySliceQuery
 import pekko.persistence.r2dbc.internal.ContinuousQuery
 import pekko.persistence.r2dbc.internal.EnvelopeOrigin
+import pekko.persistence.r2dbc.internal.PayloadCodec
 import pekko.persistence.r2dbc.internal.PubSub
 import pekko.persistence.r2dbc.internal.StartingFromSnapshotStage
 import pekko.persistence.r2dbc.journal.JournalDao.SerializedJournalRow
+import pekko.persistence.r2dbc.snapshot.PinnedSnapshotBootstrap
+import pekko.persistence.r2dbc.snapshot.PinnedSnapshotBootstrap.{
+  RetainedHistory,
+  SnapshotDisposition,
+  SnapshotTransaction,
+  StandaloneAbort,
+  StandaloneScope
+}
 import pekko.persistence.r2dbc.snapshot.SnapshotDao
 import pekko.persistence.r2dbc.snapshot.SnapshotDao.SerializedSnapshotRow
 import pekko.persistence.typed.PersistenceId
@@ -118,7 +133,7 @@ final class R2dbcReadJournal(system: ExtendedActorSystem, config: Config, cfgPat
   private def deserializePayload[Event](row: SerializedJournalRow): Option[Event] =
     row.payload.map(payload => serialization.deserialize(payload, row.serId, row.serManifest).get.asInstanceOf[Event])
 
-  private val _bySlice: BySliceQuery[SerializedJournalRow, EventEnvelope[Any]] = {
+  private def createBySlice(dao: QueryDao): BySliceQuery[SerializedJournalRow, EventEnvelope[Any]] = {
     val createEnvelope: (TimestampOffset, SerializedJournalRow) => EventEnvelope[Any] = (offset, row) => {
       val event = deserializePayload[Any](row)
       val metadata = row.metadata.map(meta => serialization.deserialize(meta.payload, meta.serId, meta.serManifest).get)
@@ -141,8 +156,10 @@ final class R2dbcReadJournal(system: ExtendedActorSystem, config: Config, cfgPat
 
     val extractOffset: EventEnvelope[Any] => TimestampOffset = env => env.offset.asInstanceOf[TimestampOffset]
 
-    new BySliceQuery(queryDao, createEnvelope, extractOffset, settings, log)(typedSystem.executionContext)
+    new BySliceQuery(dao, createEnvelope, extractOffset, settings, log)(typedSystem.executionContext)
   }
+
+  private val _bySlice = createBySlice(queryDao)
 
   private def bySlice[Event]: BySliceQuery[SerializedJournalRow, EventEnvelope[Event]] =
     _bySlice.asInstanceOf[BySliceQuery[SerializedJournalRow, EventEnvelope[Event]]]
@@ -157,8 +174,122 @@ final class R2dbcReadJournal(system: ExtendedActorSystem, config: Config, cfgPat
     new BySliceQuery(snapshotDao, createEnvelope, extractOffset, settings, log)(typedSystem.executionContext)
   }
 
-  private def deferredSnapshotOffset(offset: Offset): Option[TimestampOffset] =
-    Option.when(settings.deferSnapshotSliceOffsets)(TimestampOffset.toTimestampOffset(offset))
+  @InternalApi private[pekko] def pinnedSnapshotBootstrap: PinnedSnapshotBootstrap = {
+    checkStartFromSnapshotEnabled("pinnedSnapshotBootstrap")
+    require(settings.dialect == Dialect.Postgres, "Pinned snapshot prototype requires PostgreSQL")
+    require(settings.snapshotSettings.snapshotPayloadCodec == PayloadCodec.ByteArrayCodec,
+      "Pinned snapshot prototype requires a PostgreSQL BYTEA snapshot payload")
+    val factoryConfig = config.withFallback(typedSystem.settings.config).getConfig(settings.useConnectionFactory)
+    val factory = ConnectionFactoryProvider(typedSystem).connectionFactoryFor(settings.useConnectionFactory, config)
+    new PinnedSnapshotBootstrap(settings, snapshotDao, factory,
+      ConnectionFactorySettings.closeCallsExceeding(factoryConfig))
+  }
+
+  // Construct this source only after the committed bootstrap state permits the journal phase. A pub-sub
+  // notification may wake a poll, but never supplies data, acknowledges a snapshot or advances the offset.
+  private def pinnedJournalEvents[Event](
+      generation: UUID,
+      logPrefix: String,
+      entityType: String,
+      minSlice: Int,
+      maxSlice: Int,
+      offset: TimestampOffset): Source[EventEnvelope[Event], NotUsed] = {
+    val query = createBySlice(QueryDao.forPinnedSnapshots(settings, config, generation))
+      .asInstanceOf[BySliceQuery[SerializedJournalRow, EventEnvelope[Event]]]
+    if (settings.journalPublishEvents)
+      query.liveBySlicesWithWakeups(logPrefix, entityType, minSlice, maxSlice, offset,
+        PubSub(typedSystem).queryWakeups(entityType, minSlice, maxSlice))
+    else query.liveBySlices(logPrefix, entityType, minSlice, maxSlice, offset)
+  }
+
+  @InternalApi private[pekko] def eventsBySlicesStartingFromPinnedSnapshots[Snapshot, Event](
+      generation: UUID,
+      entityType: String,
+      minSlice: Int,
+      maxSlice: Int,
+      offset: Offset,
+      transformSnapshot: Snapshot => Event): Source[EventEnvelope[Event], NotUsed] = {
+    val pinned = pinnedSnapshotBootstrap
+    val checkpoint = TimestampOffset.toTimestampOffset(offset)
+    Source.lazyFutureSource { () =>
+      pinned.state(generation).map { state =>
+        require(state.entityType == entityType && state.minSlice == minSlice && state.maxSlice == maxSlice,
+          "A pinned snapshot generation cannot be used for another scope")
+        require(state.standaloneOwner.isEmpty, "Standalone generations require the transaction-owning driver")
+        require(
+          !checkpoint.timestamp.isBefore(state.eventStart.timestamp) &&
+          (state.complete || checkpoint.timestamp == state.eventStart.timestamp),
+          "The saved event checkpoint does not match the pinned snapshot phase")
+        val eventOffset =
+          if (!state.complete) state.eventStart
+          else if (checkpoint.timestamp == state.eventStart.timestamp) {
+            // Use the durable base ties even if a source rematerializes after only snapshot commits. The exact
+            // Projection adapter may add acknowledged snapshot PIDs at the same timestamp; the pinned sequence filter
+            // covers those entries independently and cannot hide an uncovered journal event.
+            val seen = state.eventStart.seen.foldLeft(checkpoint.seen) { case (seen, (pid, seq)) =>
+              seen.updated(pid, math.max(seq, seen.getOrElse(pid, 0L)))
+            }
+            checkpoint.copy(seen = seen)
+          } else checkpoint
+        def eventSource = pinnedJournalEvents[Event](generation, "eventsBySlicesAfterPinnedSnapshots",
+          entityType, minSlice, maxSlice, eventOffset)
+        if (state.complete) eventSource
+        else {
+          // Source delivery (including prefetch) does not acknowledge a snapshot. Keep the journal gated until the
+          // consumer's transaction has durably acknowledged the entire generation, even if it skipped an envelope.
+          val afterAcks = Source
+            .tick(scala.concurrent.duration.Duration.Zero, settings.refreshInterval, ())
+            .mapAsync(1)(_ => pinned.state(generation))
+            .filter(_.complete)
+            .take(1)
+            .flatMapConcat(_ => eventSource)
+            .mapMaterializedValue(_ => NotUsed)
+          pinned.snapshotsAfter(state)
+            .map(row => createEnvelopeFromSnapshot(row, state.eventStart, transformSnapshot))
+            .concatLazy(afterAcks)
+        }
+      }
+    }.mapMaterializedValue(_ => NotUsed)
+  }
+
+  /**
+   * Standalone snapshot handling integrated before journal admission. No snapshot envelopes or synthetic snapshot
+   * offsets go to the downstream provider. Only an explicitly acknowledged application effect participates in a commit.
+   */
+  @InternalApi private[pekko] def eventsAfterStandaloneSnapshotBootstrap[Snapshot, Event](
+      scope: StandaloneScope,
+      offset: Offset,
+      retained: Option[RetainedHistory],
+      transformSnapshot: Snapshot => Event,
+      stepTimeout: FiniteDuration = 20.seconds)(
+      snapshotHandler: (SnapshotTransaction, EventEnvelope[Event]) => Future[SnapshotDisposition])
+      : Source[EventEnvelope[Event], NotUsed] =
+    retained match {
+      case None          => Source.failed(new IllegalStateException("No retained journal history contract"))
+      case Some(history) =>
+        require(stepTimeout > Duration.Zero, "Standalone snapshot step timeout must be positive")
+        val pinned = pinnedSnapshotBootstrap
+        val supplied = TimestampOffset.toTimestampOffset(offset)
+        Source.fromMaterializer { (_, _) =>
+          val abort = new StandaloneAbort
+          val steps = Source.unfoldAsync(()) { _ =>
+            pinned.standaloneStep(scope, supplied, history, abort, stepTimeout) { (tx, row) =>
+              snapshotHandler(tx, createEnvelopeFromSnapshot(row, supplied, transformSnapshot))
+            }.map(continue => if (continue) Some(() -> ()) else None)
+          }
+          val journal = Source.lazyFutureSource { () =>
+            pinned.verifyStandaloneAdmission(scope, supplied, history).map { admitted =>
+              pinnedJournalEvents[Event](scope.generation, "eventsAfterStandaloneSnapshotBootstrap",
+                scope.entityType, scope.minSlice, scope.maxSlice, admitted)
+            }
+          }.mapMaterializedValue(_ => NotUsed)
+          steps.mapConcat(_ => List.empty[EventEnvelope[Event]]).concatLazy(journal)
+            .watchTermination { (_, stopped) =>
+              stopped.onComplete(_ => abort.cancel())
+              NotUsed
+            }
+        }.mapMaterializedValue(_ => NotUsed)
+    }
 
   private def createEnvelopeFromSnapshot[Snapshot, Event](
       row: SerializedSnapshotRow,
@@ -287,8 +418,7 @@ final class R2dbcReadJournal(system: ExtendedActorSystem, config: Config, cfgPat
             maxSlice,
             offset,
             filterEventsBeforeSnapshots[Event](snapshotOffsets, backtrackingEnabled = false))
-        },
-        deferredSnapshotOffset(offset)))
+        }))
   }
 
   /**
@@ -317,7 +447,6 @@ final class R2dbcReadJournal(system: ExtendedActorSystem, config: Config, cfgPat
     val snapshotSource =
       snapshotsBySlice[Snapshot, Event](transformSnapshot)
         .currentBySlices("snapshotsBySlices", entityType, minSlice, maxSlice, offset)
-    val deferredOffset = deferredSnapshotOffset(offset)
 
     Source.fromGraph(
       new StartingFromSnapshotStage[Event](
@@ -338,10 +467,7 @@ final class R2dbcReadJournal(system: ExtendedActorSystem, config: Config, cfgPat
               offset,
               filterEventsBeforeSnapshots[Event](snapshotOffsets, settings.backtrackingEnabled))
 
-          // Even with backtracking enabled, the PubSub timestamp window is not an ordering guarantee.
-          // After the snapshot phase, a publication can still deliver an offset ahead of unprocessed DB
-          // rows. Saving it could skip those rows on restart, so keep opted-in queries on the database path.
-          if (settings.journalPublishEvents && deferredOffset.isEmpty) {
+          if (settings.journalPublishEvents) {
             // Note that events via PubSub are not filtered by snapshotOffsets. It's unlikely that
             // those will be earlier than the snapshots and duplicates must be handled downstream in that case.
             // If we would use the filterEventsBeforeSnapshots function for PubSub it would be difficult to
@@ -351,8 +477,7 @@ final class R2dbcReadJournal(system: ExtendedActorSystem, config: Config, cfgPat
             mergeDbAndPubSubSources(dbSource, pubSubSource)
           } else
             dbSource
-        },
-        deferredOffset))
+        }))
   }
 
   /**
