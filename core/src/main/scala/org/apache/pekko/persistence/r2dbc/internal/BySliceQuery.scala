@@ -58,9 +58,11 @@ import org.slf4j.Logger
       latestBacktrackingSeenCount: Int,
       backtrackingExpectFiltered: Int,
       buckets: Buckets,
-      // System.nanoTime when the previous normal query was created, if it had no upper bound
-      previousUnboundedQueryStart: Option[Long] = None,
-      // all events before this database time have been read, once the current backtracking round completes
+      // true if the latest query had no upper bound other than the behind-current-time of the database query
+      latestQueryUnbounded: Boolean = false,
+      // Defined in a backtracking round that started when the query was caught up. Such a round reads up to the
+      // database time minus backtracking.behind-current-time instead of stopping at `latest`, and when it completes
+      // all events before this database time have been read by backtracking.
       backtrackingProgress: Option[Instant] = None) {
 
     def backtracking: Boolean = backtrackingCount > 0
@@ -76,12 +78,12 @@ import org.slf4j.Logger
     def nextQueryToTimestamp(atLeastNumberOfEvents: Int): Option[Instant] = {
       buckets.findTimeForLimit(nextQueryFromTimestamp, atLeastNumberOfEvents) match {
         case Some(t) =>
-          if (backtracking)
+          if (backtracking && backtrackingProgress.isEmpty)
             if (t.isAfter(latest.timestamp)) Some(latest.timestamp) else Some(t)
           else
             Some(t)
         case None =>
-          if (backtracking) Some(latest.timestamp)
+          if (backtracking && backtrackingProgress.isEmpty) Some(latest.timestamp)
           else None
       }
     }
@@ -171,13 +173,22 @@ import org.slf4j.Logger
 
   /**
    * Creates and recognizes the envelope that `liveBySlices` emits when a backtracking round has completed while the
-   * query was caught up. Its timestamp is a database time before which all events have been read, so a consumer can
-   * use it to track backtracking progress during idle periods. The envelope is not an event and must be removed from
-   * the stream before it reaches the consumer of the query.
+   * query was caught up. Its timestamp is a database time before which all events have been read by backtracking, so
+   * a consumer can use it to track backtracking progress during idle periods. The envelope is not an event and must
+   * be removed from the stream before it reaches the consumer of the query.
+   *
+   * @param create
+   *   creates the marker envelope from entity type, min slice and the progress timestamp
+   * @param isMarker
+   *   recognizes the marker envelope
+   * @param behindCurrentTimeClock
+   *   reads the clock that the database evaluates the `behindCurrentTime` condition of `Dao.rowsBySlices` with. That
+   *   is not `Dao.currentDbTimestamp` for all dialects.
    */
   final case class ProgressMarker[Envelope](
       create: (String, Int, Instant) => Envelope,
-      isMarker: Envelope => Boolean)
+      isMarker: Envelope => Boolean,
+      behindCurrentTimeClock: () => Future[Instant])
 
   trait Dao[SerializedRow] {
     def currentDbTimestamp(): Future[Instant]
@@ -408,31 +419,27 @@ import org.slf4j.Logger
         .between(state.latestBacktracking.timestamp, state.latest.timestamp)
         .compareTo(halfBacktrackingWindow) > 0)
 
-    // A backtracking round that starts right after a normal query that found nothing and had no upper bound
-    // can report progress when it completes: the normal query has read everything after `latest` that is older than
-    // its database time minus behind-current-time, and the round everything before `latest` that is older than its
-    // database time minus backtracking.behind-current-time.
+    // The query is caught up when the latest normal query found nothing and had no upper bound. The backtracking
+    // round that starts then can read further than `latest`, up to the database time minus
+    // backtracking.behind-current-time, without reading a backlog that the normal query hasn't emitted yet. When
+    // the round completes, backtracking has read all events before that time, and that is reported with a progress
+    // marker. The range after `latest` is not left to the normal query because the normal query only stays
+    // behind-current-time behind, and might not see events from transactions that are committed late.
     def startsCaughtUpBacktrackingRound(state: QueryState): Boolean =
-      progressMarker.isDefined && !state.backtracking && state.rowCount == 0 &&
-      state.previousUnboundedQueryStart.isDefined && switchToBacktracking(state, idleCountAfter(state))
+      progressMarker.isDefined && !state.backtracking && state.rowCount == 0 && state.latestQueryUnbounded &&
+      switchToBacktracking(state, idleCountAfter(state))
 
-    // The database time is read after the normal query ran. The normal query's own database time is no earlier than
-    // this one minus the time that has passed since the normal query was created.
-    def backtrackingProgress(dbTime: Instant, normalQueryStart: Long): Instant = {
-      val sinceNormalQuery = JDuration.ofNanos(System.nanoTime() - normalQueryStart)
-      val readByNormalQuery = dbTime.minus(sinceNormalQuery).minus(settings.behindCurrentTime.toJava)
-      val readByBacktracking = dbTime.minus(settings.backtrackingBehindCurrentTime.toJava)
-      if (readByNormalQuery.isBefore(readByBacktracking)) readByNormalQuery else readByBacktracking
-    }
-
+    // The clock is read before the round starts, and it's the same clock that the database evaluates the
+    // behindCurrentTime condition of the backtracking queries with. Those queries run later and therefore read at
+    // least up to this time minus backtracking.behind-current-time.
     def beforeLiveQuery(state: QueryState): Option[Future[QueryState]] = {
       val bucketsUpdate = beforeQuery(logPrefix, entityType, minSlice, maxSlice, state)
-      state.previousUnboundedQueryStart match {
-        case Some(normalQueryStart) if startsCaughtUpBacktrackingRound(state) =>
+      progressMarker match {
+        case Some(marker) if startsCaughtUpBacktrackingRound(state) =>
           val stateFuture = bucketsUpdate.getOrElse(Future.successful(state))
           Some(stateFuture.flatMap { s =>
-            dao.currentDbTimestamp().map { dbTime =>
-              s.copy(backtrackingProgress = Some(backtrackingProgress(dbTime, normalQueryStart)))
+            marker.behindCurrentTimeClock().map { dbTime =>
+              s.copy(backtrackingProgress = Some(dbTime.minus(settings.backtrackingBehindCurrentTime.toJava)))
             }
           })
         case _ =>
@@ -446,13 +453,9 @@ import org.slf4j.Logger
       val fromBacktracking = !toBacktracking && switchFromBacktracking(state)
       val progress: Option[Envelope] =
         (progressMarker, state.backtrackingProgress) match {
-          case (Some(marker), Some(progressTimestamp)) if fromBacktracking =>
-            log.debug(
-              "{} backtracking caught up from slices [{} - {}], all events before [{}] have been read.",
-              logPrefix,
-              minSlice: java.lang.Integer,
-              maxSlice: java.lang.Integer,
-              progressTimestamp)
+          // not when the last query of the round had an upper bound from the bucket counts, because then the round
+          // hasn't read up to the progress timestamp
+          case (Some(marker), Some(progressTimestamp)) if fromBacktracking && state.latestQueryUnbounded =>
             Some(marker.create(entityType, minSlice, progressTimestamp))
           case _ => None
         }
@@ -477,7 +480,9 @@ import org.slf4j.Logger
             idleCount = newIdleCount,
             backtrackingCount = 1,
             latestBacktracking = fromOffset,
-            backtrackingExpectFiltered = state.latestBacktrackingSeenCount)
+            backtrackingExpectFiltered = state.latestBacktrackingSeenCount,
+            // only kept when beforeLiveQuery has set it for this round
+            backtrackingProgress = if (startsCaughtUpBacktrackingRound(state)) state.backtrackingProgress else None)
         } else if (fromBacktracking) {
           // switch from backtracking
           state.copy(
@@ -541,12 +546,7 @@ import org.slf4j.Logger
           backtracking = newState.backtracking)
         .via(deserializeAndAddOffset(newState.currentOffset))
 
-      val stateAfterQuery =
-        if (newState.backtracking) newState
-        else newState.copy(previousUnboundedQueryStart =
-          if (toTimestamp.isEmpty) Some(System.nanoTime()) else None)
-
-      stateAfterQuery ->
+      newState.copy(latestQueryUnbounded = toTimestamp.isEmpty) ->
       Some(progress match {
         case Some(marker) => Source.single(marker).concat(rows)
         case None         => rows
