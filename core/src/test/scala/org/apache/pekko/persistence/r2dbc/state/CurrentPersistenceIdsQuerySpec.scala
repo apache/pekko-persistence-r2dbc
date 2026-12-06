@@ -185,10 +185,14 @@ class CurrentPersistenceIdsQuerySpec
 
     List(false, true).foreach { paged =>
       val queryKind = if (paged) "paged Java lookup" else "Scala lookup without a cursor"
-      s"match SQL wildcard characters literally in entity types for $queryKind" in {
+      s"match SQL pattern characters literally in entity types for $queryKind" in {
         val javadslStore = DurableStateStoreRegistry(testKit.system)
           .getDurableStateStoreFor(classOf[JavadslR2dbcDurableStateStore[String]], R2dbcDurableStateStore.Identifier)
-        val cases = Seq("order_v2" -> "orderxv2", "rate%type" -> "ratextype", "with!mark" -> "withmark")
+        val cases = Seq(
+          "order_v2" -> "orderxv2",
+          "rate%type" -> "ratextype",
+          "with!mark" -> "withmark",
+          "with\\mark" -> "withmark")
         cases.foreach { case (literalName, similarName) =>
           val prefix = nextEntityType()
           val entityType = s"$prefix-$literalName"
