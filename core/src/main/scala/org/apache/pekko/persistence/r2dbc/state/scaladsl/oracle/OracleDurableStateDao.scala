@@ -55,17 +55,18 @@ private[r2dbc] class OracleDurableStateDao(
     if (tags.isEmpty) stmt.bindNull(index, classOf[String])
     else stmt.bind(index, MySQLJournalDao.tagsToJson(tags))
 
-  override def selectBucketsSql(minSlice: Int, maxSlice: Int): String =
+  override protected def selectBucketsSql(table: String, minSlice: Int, maxSlice: Int): String =
     sql"""
      SELECT ${OracleUtils.bucketSql} AS bucket, count(*) AS count
-     FROM $stateTable
+     FROM $table
      WHERE ${OracleUtils.entityTypeCondition}
      AND slice BETWEEN $minSlice AND $maxSlice
      AND db_timestamp >= ? AND db_timestamp <= ?
      GROUP BY bucket ORDER BY bucket LIMIT ?
      """
 
-  override def stateBySlicesRangeSql(
+  override protected def stateBySlicesRangeSql(
+      table: String,
       maxDbTimestampParam: Boolean,
       behindCurrentTime: FiniteDuration,
       backtracking: Boolean,
@@ -83,7 +84,7 @@ private[r2dbc] class OracleDurableStateDao(
 
     sql"""
       $selectColumns
-      FROM $stateTable
+      FROM $table
       WHERE ${OracleUtils.entityTypeCondition}
       AND slice BETWEEN $minSlice AND $maxSlice
       AND db_timestamp >= ? $maxDbTimestampParamCondition ${OracleUtils.behindCurrentTimeIntervalCondition(
