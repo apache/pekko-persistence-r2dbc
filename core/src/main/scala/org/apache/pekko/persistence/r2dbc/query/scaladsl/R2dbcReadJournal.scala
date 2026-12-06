@@ -157,6 +157,9 @@ final class R2dbcReadJournal(system: ExtendedActorSystem, config: Config, cfgPat
     new BySliceQuery(snapshotDao, createEnvelope, extractOffset, settings, log)(typedSystem.executionContext)
   }
 
+  private def deferredSnapshotOffset(offset: Offset): Option[TimestampOffset] =
+    Option.when(settings.deferSnapshotSliceOffsets)(TimestampOffset.toTimestampOffset(offset))
+
   private def createEnvelopeFromSnapshot[Snapshot, Event](
       row: SerializedSnapshotRow,
       offset: TimestampOffset,
@@ -284,7 +287,8 @@ final class R2dbcReadJournal(system: ExtendedActorSystem, config: Config, cfgPat
             maxSlice,
             offset,
             filterEventsBeforeSnapshots[Event](snapshotOffsets, backtrackingEnabled = false))
-        }))
+        },
+        deferredSnapshotOffset(offset)))
   }
 
   /**
@@ -313,6 +317,7 @@ final class R2dbcReadJournal(system: ExtendedActorSystem, config: Config, cfgPat
     val snapshotSource =
       snapshotsBySlice[Snapshot, Event](transformSnapshot)
         .currentBySlices("snapshotsBySlices", entityType, minSlice, maxSlice, offset)
+    val deferredOffset = deferredSnapshotOffset(offset)
 
     Source.fromGraph(
       new StartingFromSnapshotStage[Event](
@@ -333,7 +338,10 @@ final class R2dbcReadJournal(system: ExtendedActorSystem, config: Config, cfgPat
               offset,
               filterEventsBeforeSnapshots[Event](snapshotOffsets, settings.backtrackingEnabled))
 
-          if (settings.journalPublishEvents) {
+          // Even with backtracking enabled, the PubSub timestamp window is not an ordering guarantee.
+          // After the snapshot phase, a publication can still deliver an offset ahead of unprocessed DB
+          // rows. Saving it could skip those rows on restart, so keep opted-in queries on the database path.
+          if (settings.journalPublishEvents && deferredOffset.isEmpty) {
             // Note that events via PubSub are not filtered by snapshotOffsets. It's unlikely that
             // those will be earlier than the snapshots and duplicates must be handled downstream in that case.
             // If we would use the filterEventsBeforeSnapshots function for PubSub it would be difficult to
@@ -343,7 +351,8 @@ final class R2dbcReadJournal(system: ExtendedActorSystem, config: Config, cfgPat
             mergeDbAndPubSubSources(dbSource, pubSubSource)
           } else
             dbSource
-        }))
+        },
+        deferredOffset))
   }
 
   /**
