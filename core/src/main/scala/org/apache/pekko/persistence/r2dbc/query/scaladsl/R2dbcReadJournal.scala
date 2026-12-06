@@ -147,7 +147,8 @@ final class R2dbcReadJournal(system: ExtendedActorSystem, config: Config, cfgPat
       if (settings.journalPublishEvents && settings.backtrackingEnabled)
         Some(BySliceQuery.ProgressMarker[EventEnvelope[Any]](
           createBacktrackingProgressEnvelope,
-          EnvelopeOrigin.fromBacktrackingProgress))
+          EnvelopeOrigin.fromBacktrackingProgress,
+          () => queryDao.behindCurrentTimeClock()))
       else None
 
     new BySliceQuery(queryDao, createEnvelope, extractOffset, settings, log, progressMarker)(
@@ -534,7 +535,11 @@ final class R2dbcReadJournal(system: ExtendedActorSystem, config: Config, cfgPat
                   env :: Nil
                 } else if (EnvelopeOrigin.fromBacktrackingProgress(env)) {
                   if (t.timestamp.isAfter(latestBacktracking)) latestBacktracking = t.timestamp
-                  log.trace("Backtracking has read all events before [{}].", t.timestamp)
+                  log.debug(
+                    "Backtracking of entity type [{}] from slice [{}] has read all events before [{}].",
+                    env.entityType,
+                    env.slice: java.lang.Integer,
+                    t.timestamp)
                   Nil // not an event, never emitted
                 } else if (EnvelopeOrigin.fromPubSub(env) && latestBacktracking == Instant.EPOCH) {
                   log.trace(
