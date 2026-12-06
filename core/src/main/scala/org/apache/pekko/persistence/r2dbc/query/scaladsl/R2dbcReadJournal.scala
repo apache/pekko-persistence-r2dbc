@@ -338,6 +338,9 @@ final class R2dbcReadJournal(system: ExtendedActorSystem, config: Config, cfgPat
               offset,
               filterEventsBeforeSnapshots[Event](snapshotOffsets, settings.backtrackingEnabled))
 
+          // Even with backtracking enabled, the PubSub timestamp window is not an ordering guarantee.
+          // After the snapshot phase, a publication can still deliver an offset ahead of unprocessed DB
+          // rows. Saving it could skip those rows on restart, so keep opted-in queries on the database path.
           if (settings.journalPublishEvents && deferredOffset.isEmpty) {
             // Note that events via PubSub are not filtered by snapshotOffsets. It's unlikely that
             // those will be earlier than the snapshots and duplicates must be handled downstream in that case.

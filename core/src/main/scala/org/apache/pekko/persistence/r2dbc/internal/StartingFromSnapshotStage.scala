@@ -40,11 +40,6 @@ import pekko.stream.stage.OutHandler
     deferredSnapshotOffset: Option[TimestampOffset])
     extends GraphStage[SourceShape[EventEnvelope[Event]]] {
 
-  def this(
-      snapshotSource: Source[EventEnvelope[Event], NotUsed],
-      primarySource: Map[String, (Long, Instant)] => Source[EventEnvelope[Event], NotUsed]) =
-    this(snapshotSource, primarySource, None)
-
   val out: Outlet[EventEnvelope[Event]] = Outlet("out")
 
   override val shape: SourceShape[EventEnvelope[Event]] = SourceShape(out)
