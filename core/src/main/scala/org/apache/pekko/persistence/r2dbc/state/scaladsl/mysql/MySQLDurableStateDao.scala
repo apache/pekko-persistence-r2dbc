@@ -55,9 +55,6 @@ private[r2dbc] class MySQLDurableStateDao(
     if (tags.isEmpty) stmt.bindNull(index, classOf[String])
     else stmt.bind(index, MySQLJournalDao.tagsToJson(tags))
 
-  override def selectBucketsSql(minSlice: Int, maxSlice: Int): String =
-    selectBucketsSql(stateTable, minSlice, maxSlice)
-
   override protected def selectBucketsSql(table: String, minSlice: Int, maxSlice: Int): String = {
     sql"""
      SELECT CAST(UNIX_TIMESTAMP(db_timestamp) AS SIGNED) / 10 AS bucket, count(*) AS count
@@ -68,14 +65,6 @@ private[r2dbc] class MySQLDurableStateDao(
      GROUP BY bucket ORDER BY bucket LIMIT ?
      """
   }
-
-  override def stateBySlicesRangeSql(
-      maxDbTimestampParam: Boolean,
-      behindCurrentTime: FiniteDuration,
-      backtracking: Boolean,
-      minSlice: Int,
-      maxSlice: Int): String =
-    stateBySlicesRangeSql(stateTable, maxDbTimestampParam, behindCurrentTime, backtracking, minSlice, maxSlice)
 
   override protected def stateBySlicesRangeSql(
       table: String,

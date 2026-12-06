@@ -15,8 +15,10 @@ package org.apache.pekko.persistence.r2dbc.state
 
 import java.time.Instant
 
+import scala.concurrent.Await
 import scala.concurrent.Future
 import scala.concurrent.duration._
+import scala.util.Using
 
 import org.apache.pekko
 import pekko.Done
@@ -47,6 +49,7 @@ import pekko.persistence.r2dbc.state.scaladsl.DurableStateDao
 import pekko.persistence.r2dbc.state.scaladsl.R2dbcDurableStateStore
 import pekko.persistence.state.DurableStateStoreRegistry
 import pekko.stream.KillSwitches
+import pekko.stream.scaladsl.Keep
 import pekko.stream.scaladsl.Sink
 import pekko.stream.scaladsl.Source
 
@@ -88,6 +91,27 @@ class DurableStateBySliceSpec
 
   override def typedSystem: ActorSystem[?] = system
 
+  private var cleanupCustomTable = false
+
+  private def customStateBySliceTable: String = {
+    val table = stateSettings.schema.fold(customTableName)(schema => s"$schema.$customTableName")
+    assert(table != stateSettings.durableStateTableWithSchema,
+      "The custom entity must use a separate durable state table")
+    table
+  }
+
+  override protected def afterAll(): Unit = {
+    val shutdown: AutoCloseable = () => super.afterAll()
+    Using.resource(shutdown) { _ =>
+      if (cleanupCustomTable) {
+        val _ = Await.result(
+          r2dbcExecutor.executeDdl("drop custom durable state table")(
+            _.createStatement(s"drop table if exists $customStateBySliceTable")),
+          20.seconds)
+      }
+    }
+  }
+
   private val query = DurableStateStoreRegistry(testKit.system)
     .durableStateStoreFor[R2dbcDurableStateStore[String]](R2dbcDurableStateStore.Identifier)
 
@@ -116,9 +140,8 @@ class DurableStateBySliceSpec
       val defaultPid = nextPid(defaultEntityType)
       val customSlice = query.sliceForPersistenceId(customPid)
       val defaultSlice = query.sliceForPersistenceId(defaultPid)
-      val customTable = stateSettings.schema.fold(customTableName)(schema => s"$schema.$customTableName")
+      val customTable = customStateBySliceTable
       val defaultTable = stateSettings.durableStateTableWithSchema
-      assert(customTable != defaultTable, "The custom entity must use a separate durable state table")
 
       implicit val dialect: Dialect = stateSettings.dialect
       val tableDdl = dialect match {
@@ -128,6 +151,7 @@ class DurableStateBySliceSpec
         case Dialect.Postgres | Dialect.Yugabyte | Dialect.Oracle =>
           List(s"create table if not exists $customTable as select * from $defaultTable where 1 = 0")
       }
+      cleanupCustomTable = true
       tableDdl.foreach { stmt =>
         r2dbcExecutor
           .executeDdl("create custom durable state table")(_.createStatement(stmt))
@@ -179,13 +203,22 @@ class DurableStateBySliceSpec
         .futureValue shouldBe empty
 
       query.upsertObject(customPid, 2L, "custom-second", "").futureValue
-      val next = javaQuery
+      val ((terminated, killSwitch), firstChange) = javaQuery
         .changesBySlices(customEntityType, customSlice, customSlice, cursor)
         .asScala
         .collect { case update: UpdatedDurableState[String] => update }
-        .runWith(Sink.head)
-        .futureValue
-      (next.persistenceId, next.revision, next.value) shouldBe ((customPid, 2L, "custom-second"))
+        .watchTermination(Keep.right)
+        .viaMat(KillSwitches.single)(Keep.both)
+        .toMat(Sink.head)(Keep.both)
+        .run()
+      val stopLiveQuery: AutoCloseable = () => {
+        killSwitch.shutdown()
+        val _ = terminated.futureValue
+      }
+      Using.resource(stopLiveQuery) { _ =>
+        val next = firstChange.futureValue
+        (next.persistenceId, next.revision, next.value) shouldBe ((customPid, 2L, "custom-second"))
+      }
 
       val dao = DurableStateDao.fromConfig(stateSettings, ConfigFactory.empty())(system, system.executionContext)
       eventually {

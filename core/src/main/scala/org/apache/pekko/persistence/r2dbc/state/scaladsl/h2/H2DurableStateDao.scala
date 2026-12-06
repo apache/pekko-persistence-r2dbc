@@ -50,9 +50,6 @@ private[r2dbc] class H2DurableStateDao(
   override protected def transactionTimestampSql: String =
     H2Utils.timestampLiteral(InstantFactory.nowStrictlyIncreasing())
 
-  override def selectBucketsSql(minSlice: Int, maxSlice: Int): String =
-    selectBucketsSql(stateTable, minSlice, maxSlice)
-
   override protected def selectBucketsSql(table: String, minSlice: Int, maxSlice: Int): String =
     sql"""
      SELECT CAST(EXTRACT(EPOCH FROM db_timestamp) AS BIGINT) / 10 AS bucket, count(*) AS count
@@ -62,14 +59,6 @@ private[r2dbc] class H2DurableStateDao(
      AND db_timestamp >= ? AND db_timestamp <= ?
      GROUP BY bucket ORDER BY bucket LIMIT ?
      """
-
-  override def stateBySlicesRangeSql(
-      maxDbTimestampParam: Boolean,
-      behindCurrentTime: FiniteDuration,
-      backtracking: Boolean,
-      minSlice: Int,
-      maxSlice: Int): String =
-    stateBySlicesRangeSql(stateTable, maxDbTimestampParam, behindCurrentTime, backtracking, minSlice, maxSlice)
 
   override protected def stateBySlicesRangeSql(
       table: String,
