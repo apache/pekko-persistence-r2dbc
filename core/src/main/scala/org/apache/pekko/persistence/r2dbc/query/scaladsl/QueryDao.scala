@@ -115,6 +115,12 @@ private[r2dbc] class QueryDao(val settings: QuerySettings, connectionFactory: Co
   private val currentDbTimestampSql =
     "SELECT transaction_timestamp() AS db_timestamp"
 
+  /**
+   * Selects the clock that `behindCurrentTimeIntervalCondition` compares `db_timestamp` with, as `db_timestamp`.
+   */
+  protected def behindCurrentTimeClockSql: String =
+    "SELECT transaction_timestamp() AS db_timestamp"
+
   protected def selectColumns(backtracking: Boolean): String =
     if (backtracking)
       "SELECT slice, persistence_id, seq_nr, db_timestamp, statement_timestamp() AS read_db_timestamp, tags, event_ser_id, event_ser_manifest "
@@ -199,6 +205,23 @@ private[r2dbc] class QueryDao(val settings: QuerySettings, connectionFactory: Co
       .map {
         case Some(time) => time
         case None       => throw new IllegalStateException(s"Expected one row for: $currentDbTimestampSql")
+      }
+  }
+
+  /**
+   * The current time of the clock that the `behindCurrentTime` condition of `rowsBySlices` is evaluated with. Always
+   * read from the database, also for the dialects where `currentDbTimestamp` is the time of the JVM, because the
+   * clocks of the JVM and the database may differ.
+   */
+  def behindCurrentTimeClock(): Future[Instant] = {
+    val clockSql = behindCurrentTimeClockSql
+    r2dbcExecutor
+      .selectOne("select behind current time clock")(
+        connection => connection.createStatement(clockSql),
+        row => row.get("db_timestamp", classOf[Instant]))
+      .map {
+        case Some(time) => time
+        case None       => throw new IllegalStateException(s"Expected one row for: $clockSql")
       }
   }
 
