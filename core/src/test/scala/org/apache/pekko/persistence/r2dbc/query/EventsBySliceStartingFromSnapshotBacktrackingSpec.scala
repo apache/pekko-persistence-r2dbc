@@ -54,6 +54,7 @@ object EventsBySliceStartingFromSnapshotBacktrackingSpec {
     pekko.persistence.r2dbc {
       journal.publish-events = on
       query {
+        backtracking-progress-when-idle = on
         start-from-snapshot.enabled = true
         refresh-interval = 200 millis
         # The backtracking queries of a round that starts when the query is caught up read recent events several

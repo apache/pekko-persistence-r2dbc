@@ -60,6 +60,7 @@ object EventsBySlicePubSubBacktrackingProgressSpec {
     pekko.persistence.r2dbc {
       journal.publish-events = on
       query {
+        backtracking-progress-when-idle = on
         refresh-interval = 200 millis
         # The events that are written during the tests are not emitted by the database queries, only via pub-sub.
         # The tests can't pass by receiving them from the database, however slow the test run is.

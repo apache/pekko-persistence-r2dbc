@@ -141,10 +141,11 @@ final class R2dbcReadJournal(system: ExtendedActorSystem, config: Config, cfgPat
 
     val extractOffset: EventEnvelope[Any] => TimestampOffset = env => env.offset.asInstanceOf[TimestampOffset]
 
-    // Only skipPubSubTooFarAhead uses (and removes) the progress markers, so they are only emitted when it is in
-    // the stream.
+    // Opt-in with backtracking-progress-when-idle. Only skipPubSubTooFarAhead uses (and removes) the progress
+    // markers, so they are only emitted when it is in the stream. Without the progress marker the backtracking
+    // queries never read past the position of the normal queries.
     val progressMarker =
-      if (settings.journalPublishEvents && settings.backtrackingEnabled)
+      if (settings.backtrackingProgressWhenIdle && settings.journalPublishEvents && settings.backtrackingEnabled)
         Some(BySliceQuery.ProgressMarker[EventEnvelope[Any]](
           createBacktrackingProgressEnvelope,
           EnvelopeOrigin.fromBacktrackingProgress,

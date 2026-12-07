@@ -111,6 +111,16 @@ class R2dbcSettingsSpec extends AnyWordSpec with TestSuite with Matchers {
       connectionFactorySettings.urlOption should not be defined
     }
 
+    "have backtracking progress when idle disabled by default" in {
+      val config = ConfigFactory.load()
+      QuerySettings(config.getConfig("pekko.persistence.r2dbc.query")).backtrackingProgressWhenIdle shouldBe false
+
+      val enabledConfig = ConfigFactory.load(
+        ConfigFactory.parseString("pekko.persistence.r2dbc.query.backtracking-progress-when-idle = on"))
+      QuerySettings(
+        enabledConfig.getConfig("pekko.persistence.r2dbc.query")).backtrackingProgressWhenIdle shouldBe true
+    }
+
     "parse the mariadb dialect" in {
       Dialect.fromString("mariadb") shouldBe Dialect.MariaDB
       Dialect.fromString("MariaDB") shouldBe Dialect.MariaDB

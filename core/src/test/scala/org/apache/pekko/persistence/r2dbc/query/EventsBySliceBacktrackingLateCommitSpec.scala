@@ -65,6 +65,7 @@ object EventsBySliceBacktrackingLateCommitSpec {
       # written directly to the database and not published
       journal.publish-events = on
       query {
+        backtracking-progress-when-idle = on
         refresh-interval = 200 millis
         # The backtracking queries of a round that starts when the query is caught up read the events of the test
         # many seconds before the normal queries do.
