@@ -381,18 +381,21 @@ final class R2dbcReadJournal(system: ExtendedActorSystem, config: Config, cfgPat
    * implementation). Entities without a snapshot, or with a snapshot that was not found by the snapshot query, can have
    * events before that timestamp and those would otherwise be missed.
    *
-   * The entry of a persistence id is kept until both the normal queries and the backtracking queries have read past
-   * its snapshot. Either of them can be first: backtracking reads behind the normal queries, but a backtracking round
-   * that starts when the query is caught up reads up to `backtracking.behind-current-time`, which can be ahead of
-   * the `behind-current-time` of the normal queries.
+   * With backtracking, the entry of a persistence id is kept until the normal queries have read past its snapshot
+   * and backtracking has read past it after that. Backtracking that reads past the snapshot before the normal
+   * queries doesn't count. That happens in a backtracking round that starts when the query is caught up, which
+   * reads up to `backtracking.behind-current-time` and that can be ahead of the `behind-current-time` of the normal
+   * queries. Such a round doesn't move the backtracking position past the position of the normal queries, see
+   * `BySliceQuery.QueryState.backtrackingRecovery`, so the following rounds read the same events again. Once the
+   * normal queries have read past the snapshot, the backtracking queries read the events up to it in timestamp
+   * order and keep their position, and don't read them again.
    */
   private def filterEventsBeforeSnapshots[Event](
       snapshotOffsets: Map[String, (Long, Instant)],
       backtrackingEnabled: Boolean): EventEnvelope[Event] => Boolean = {
     var _snapshotOffsets = snapshotOffsets
-    // persistence ids for which the normal queries, or the backtracking queries, have read past the snapshot
+    // persistence ids for which the normal queries have read past the snapshot
     var passedByQuery = Set.empty[String]
-    var passedByBacktracking = Set.empty[String]
     env => {
       if (_snapshotOffsets.isEmpty)
         true
@@ -401,16 +404,14 @@ final class R2dbcReadJournal(system: ExtendedActorSystem, config: Config, cfgPat
           case None                     => true
           case Some((snapshotSeqNr, _)) =>
             if (env.sequenceNr >= snapshotSeqNr) {
-              if (env.source == EnvelopeOrigin.SourceQuery) passedByQuery += env.persistenceId
-              else if (env.source == EnvelopeOrigin.SourceBacktracking) passedByBacktracking += env.persistenceId
-
-              // release memory by removing from the _snapshotOffsets Map, but not before the slower of the two
-              // has passed, because it would emit the events before the snapshot
-              if (passedByQuery.contains(env.persistenceId) &&
-                (!backtrackingEnabled || passedByBacktracking.contains(env.persistenceId))) {
+              // release memory by removing from the _snapshotOffsets Map, but not before both have passed, because
+              // the other one would emit the events before the snapshot
+              if (env.source == EnvelopeOrigin.SourceQuery) {
+                if (backtrackingEnabled) passedByQuery += env.persistenceId
+                else _snapshotOffsets -= env.persistenceId
+              } else if (env.source == EnvelopeOrigin.SourceBacktracking && passedByQuery.contains(env.persistenceId)) {
                 _snapshotOffsets -= env.persistenceId
                 passedByQuery -= env.persistenceId
-                passedByBacktracking -= env.persistenceId
               }
             }
 

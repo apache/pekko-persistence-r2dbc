@@ -116,18 +116,31 @@ class EventsBySliceStartingFromSnapshotBacktrackingSpec
       persister ! PersistWithAck("e-4", probe.ref)
       probe.expectMessage(Done)
 
-      @tailrec def receiveUntilFromQuery(
+      @tailrec def receiveUntil(
           seqNr: Long,
+          source: String,
           received: Vector[EventEnvelope[String]]): Vector[EventEnvelope[String]] = {
         val env = result.expectNext(20.seconds)
-        if (env.sequenceNr == seqNr && env.source == EnvelopeOrigin.SourceQuery) received :+ env
-        else receiveUntilFromQuery(seqNr, received :+ env)
+        if (env.sequenceNr == seqNr && env.source == source) received :+ env
+        else receiveUntil(seqNr, source, received :+ env)
       }
-      val received = receiveUntilFromQuery(4L, Vector.empty)
+      val untilQuery = receiveUntil(4L, EnvelopeOrigin.SourceQuery, Vector.empty)
+      untilQuery.last.event shouldBe "e-4"
 
-      // e-4 may also have been emitted from pub-sub and from backtracking, but nothing from before the snapshot
-      received.map(_.sequenceNr).toSet shouldBe Set(4L)
-      received.last.event shouldBe "e-4"
+      // The backtracking rounds before this didn't keep their position, because they were ahead of the normal
+      // queries. The next round reads e-1 to e-4 again, and it is the first one to emit e-4 after the normal queries.
+      val untilBacktracking = receiveUntil(4L, EnvelopeOrigin.SourceBacktracking, Vector.empty)
+
+      // a later event is still emitted, and when the normal queries have read it backtracking has run again
+      persister ! PersistWithAck("e-5", probe.ref)
+      probe.expectMessage(Done)
+      val untilLaterEvent = receiveUntil(5L, EnvelopeOrigin.SourceQuery, Vector.empty)
+      untilLaterEvent.last.event shouldBe "e-5"
+
+      // e-4 and e-5 may also have been emitted from pub-sub and from backtracking, but nothing from before the
+      // snapshot, from any source
+      val received = untilQuery ++ untilBacktracking ++ untilLaterEvent
+      received.map(_.sequenceNr).toSet shouldBe Set(4L, 5L)
 
       result.cancel()
     }
