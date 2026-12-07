@@ -238,7 +238,7 @@ final class R2dbcReadJournal(system: ExtendedActorSystem, config: Config, cfgPat
           // Source delivery (including prefetch) does not acknowledge a snapshot. Keep the journal gated until the
           // consumer's transaction has durably acknowledged the entire generation, even if it skipped an envelope.
           val afterAcks = Source
-            .tick(scala.concurrent.duration.Duration.Zero, settings.refreshInterval, ())
+            .tick(Duration.Zero, settings.refreshInterval, ())
             .mapAsync(1)(_ => pinned.state(generation))
             .filter(_.complete)
             .take(1)

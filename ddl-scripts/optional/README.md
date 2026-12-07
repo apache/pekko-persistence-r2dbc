@@ -17,9 +17,29 @@
 
 # PostgreSQL pinned snapshots (experimental)
 
-Only the explicit PostgreSQL BYTEA bootstrap uses these objects. Do not install them for the standard read journal, and do not substitute JSONB. PostgreSQL 14 is the minimum for the SQL-standard function body; use a PostgreSQL release that is still supported. This prototype was exercised on PostgreSQL 18.7. Select the configured journal schema before installing the SQL file once, as a non-login, non-superuser owner. The target schema must not grant CREATE to application roles; use a trusted install-time search path. The ACK function binds the owner's real tables at definition time, and runs with a fixed pg_catalog, pg_temp search path. No credentials or roles are created by this script.
+These optional objects are used only by the explicit PostgreSQL BYTEA bootstrap. Do not install them for the
+standard read journal or substitute JSONB.
 
-Use a write-capable PostgreSQL primary; SELECT FOR SHARE and SELECT FOR UPDATE are not available during hot standby. Ordinary read-only replicas are not valid targets for this opt-in path. Use distinct existing database roles. The runtime role must not own the schema, inherit the owner or provisioning role, or receive default broad table privileges. In the example below, change role names and schema search path for the deployment. This example uses the existing schema pinbox and assumes the two runtime logins already have CONNECT on the database; use your actual schema, tables, and roles. Provisioner needs to read the source snapshot; consumer needs the retained journal. Grant the application-specific effect and retention-policy privileges separately.
+## Install
+
+- Use a supported PostgreSQL release. The SQL-standard function body requires PostgreSQL 14 or later. This
+  prototype was exercised on PostgreSQL 18.7.
+- Use a write-capable primary. `SELECT FOR SHARE` and `SELECT FOR UPDATE` are not available during hot
+  standby, so this opt-in path cannot use an ordinary read-only replica.
+- Select the configured journal schema and install the SQL file once as a non-login, non-superuser owner.
+  Use a trusted install-time search path and do not grant `CREATE` on the target schema to application roles.
+  The ACK function binds the owner's actual tables at definition time and runs with a fixed
+  `pg_catalog, pg_temp` search path. The script does not create roles or credentials.
+
+## Configure roles
+
+Use distinct existing database roles. The runtime role must not own the schema, inherit the owner or
+provisioning role, or receive broad default table privileges.
+
+This example uses the existing schema `pinbox` and assumes both runtime logins already have `CONNECT` on the
+database. Use your deployment's schema, tables, roles, and search path. The provisioner must be able to read
+the source snapshot, and the consumer must be able to read the retained journal. Grant application-specific
+effect and retention-policy privileges separately.
 
 ```sql
 GRANT USAGE ON SCHEMA pinbox TO provisioner, consumer;
@@ -35,8 +55,51 @@ GRANT UPDATE (lock_anchor) ON pinned_snapshot_generation TO consumer;
 GRANT EXECUTE ON FUNCTION pinned_snapshot_ack(UUID, VARCHAR, BIGINT, VARCHAR) TO consumer;
 ```
 
-Provision a fresh UUID and its frozen snapshot rows in one transaction, using the existing create operation and the provisioning role. A later insert cannot add coverage to an already-created generation: the insert-only role cannot provide the captured transaction ID, and the foreign key checks the default against the generation. The runtime role does not have UPDATE on progress. It may execute the scoped, next-ordinal ACK operation; it cannot jump, rewind, or supply the wrong PID, sequence number, or standalone owner. PostgreSQL requires UPDATE on at least one column for a row lock. Only the constant-false, CHECK-protected lock_anchor may be named by this role. The database validates the next identity, not the contents of an application effect: a consumer entrusted to handle or skip a row can still explicitly ACK each valid identity. A rejected direct ACK fails the returned Future; the caller must propagate that failure to the owner of the transaction for its associated effects to roll back. Do not give untrusted applications that grant. Neither role should be able to delete, truncate, or replace a generation. A missing generation stops a reader; it is not an empty generation. The journal-page and count operations use a shared lock on that generation row in the same transaction as the query. This introduces extra database work only on the opt-in path.
+## Create and read a generation
 
-A standalone owner identifies an application scope, not a database principal. Scope a deployment to a single trusted data domain. Access to frozen snapshots is as sensitive as access to the source snapshots themselves: copied data does not automatically inherit source row-level policies, deletion or backup policy. Use separate schemas and credentials for separate domains; do not grant access to copied data more broadly.
+Use the existing create operation and the provisioning role to allocate a fresh UUID and freeze its
+snapshot rows in one transaction. Later inserts cannot add coverage to an existing generation: the
+insert-only role cannot supply the captured transaction ID, and the foreign key checks the default against
+the generation.
 
-There is no automatic reclamation. The database stores one copy of every selected snapshot and its metadata, plus primary and unique indexes and WAL. Record and budget the number and size of generations. Keep payload **and coverage** while any running or restartable consumer refers to the generation, including after the final snapshot acknowledgement. Quiesce every reader and invalidate all corresponding checkpoints before removing the optional tables or retiring an identity. If a privileged administrator retires a generation, lock that header FOR UPDATE first and remove its rows and its header in the same transaction. Deleting individual coverage rows is unsupported. Do not grant piecemeal cleanup or direct reset/reuse to application roles. Never reuse a generation UUID. An owner acting outside this contract can invalidate the history; the application cannot recover arbitrarily deleted uncovered journal events or guarantee inclusion of unbounded late commits. A retention permit is not a substitute for an actual retention policy. A callback must finish all work on its supplied transaction before completing its Future; never retain a JDBC/R2DBC statement, the handle, or start untracked work. Revoking a handle does not cancel arbitrary raw work scheduled by application code.
+A missing generation stops a reader; it is not treated as empty. Journal page and count operations take a
+shared lock on the generation row in the same transaction as the query. The extra database work applies
+only to the opt-in path. PostgreSQL requires `UPDATE` privilege on at least one column to lock a row:
+the consumer can name only `lock_anchor`, which a `CHECK` constraint keeps false.
+
+## Acknowledge a snapshot
+
+The consumer cannot update progress directly. The scoped ACK operation checks the next ordinal, PID,
+sequence number, and standalone owner: it cannot jump forward or rewind. It validates the next identity,
+not the contents of an application effect. A consumer entrusted to handle or skip rows can explicitly ACK
+each valid identity, so do not give this grant to untrusted applications.
+
+A rejected direct ACK fails the returned `Future`. Propagate that failure to the transaction owner so
+the associated effects roll back. A callback must finish all work on the supplied transaction before
+completing its `Future`. Never retain a JDBC/R2DBC statement or the handle, or start untracked work.
+Revoking a handle does not cancel arbitrary raw work scheduled by application code.
+
+## Isolate copied data
+
+A standalone owner identifies an application scope, not a database principal. Scope each deployment to one
+trusted data domain. Frozen snapshots are as sensitive as the source snapshots. Copied data does not
+automatically inherit source row-level policies, deletion, or backup policy. Use separate schemas and
+credentials for separate domains and do not grant broader access to copied data.
+
+## Retain and retire generations
+
+There is no automatic reclamation. Each generation stores a copy of every selected snapshot and its
+metadata, plus primary and unique indexes and WAL. Record and budget the number and size of generations.
+Keep both payload and coverage while any running or restartable consumer refers to the generation, even
+after the final ACK.
+
+- Neither application role should be able to delete, truncate, or replace a generation. Deleting
+  individual coverage rows is unsupported. Do not give application roles piecemeal cleanup or direct
+  reset/reuse privileges.
+- Before removing the optional tables or retiring an identity, quiesce every reader and invalidate all
+  corresponding checkpoints. To retire a generation, a privileged administrator must lock the header
+  `FOR UPDATE` first, then remove the rows and header in the same transaction. Never reuse a generation UUID.
+
+An owner acting outside this contract can invalidate the history. The application cannot recover
+arbitrarily deleted uncovered journal events or guarantee inclusion of unbounded late commits. A retention
+permit is not a substitute for an actual retention policy.
