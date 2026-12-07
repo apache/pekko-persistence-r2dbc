@@ -186,10 +186,10 @@ private[r2dbc] class DurableStateDao(settings: StateSettings, connectionFactory:
     FROM $table WHERE persistence_id = ?"""
   }
 
-  protected def selectBucketsSql(minSlice: Int, maxSlice: Int): String = {
+  protected def selectBucketsSql(table: String, minSlice: Int, maxSlice: Int): String = {
     sql"""
      SELECT extract(EPOCH from db_timestamp)::BIGINT / 10 AS bucket, count(*) AS count
-     FROM $stateTable
+     FROM $table
      WHERE entity_type = ?
      AND ${sliceCondition(minSlice, maxSlice)}
      AND db_timestamp >= ? AND db_timestamp <= ?
@@ -320,6 +320,7 @@ private[r2dbc] class DurableStateDao(settings: StateSettings, connectionFactory:
       ORDER BY persistence_id LIMIT ?"""
 
   protected def stateBySlicesRangeSql(
+      table: String,
       maxDbTimestampParam: Boolean,
       behindCurrentTime: FiniteDuration,
       backtracking: Boolean,
@@ -342,7 +343,7 @@ private[r2dbc] class DurableStateDao(settings: StateSettings, connectionFactory:
 
     sql"""
       $selectColumns
-      FROM $stateTable
+      FROM $table
       WHERE entity_type = ?
       AND ${sliceCondition(minSlice, maxSlice)}
       AND db_timestamp >= ? $maxDbTimestampParamCondition $behindCurrentTimeIntervalCondition
@@ -689,11 +690,13 @@ private[r2dbc] class DurableStateDao(settings: StateSettings, connectionFactory:
       toTimestamp: Option[Instant],
       behindCurrentTime: FiniteDuration,
       backtracking: Boolean): Source[SerializedStateRow, NotUsed] = {
+    val table = settings.getDurableStateTableWithSchema(entityType)
     val result = r2dbcExecutor.select(s"select stateBySlices [$minSlice - $maxSlice]")(
       connection => {
         val stmt = connection
           .createStatement(
             stateBySlicesRangeSql(
+              table,
               maxDbTimestampParam = toTimestamp.isDefined,
               behindCurrentTime,
               backtracking,
@@ -866,10 +869,11 @@ private[r2dbc] class DurableStateDao(settings: StateSettings, connectionFactory:
       }
     }
 
+    val table = settings.getDurableStateTableWithSchema(entityType)
     val result = r2dbcExecutor.select(s"select bucket counts [$minSlice - $maxSlice]")(
       connection =>
         connection
-          .createStatement(selectBucketsSql(minSlice, maxSlice))
+          .createStatement(selectBucketsSql(table, minSlice, maxSlice))
           .bind(0, entityType)
           .bind(1, fromTimestamp)
           .bind(2, toTimestamp)
