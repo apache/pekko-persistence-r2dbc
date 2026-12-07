@@ -50,7 +50,11 @@ import pekko.persistence.r2dbc.query.scaladsl.R2dbcReadJournal
 import pekko.persistence.r2dbc.state.scaladsl.R2dbcDurableStateStore
 import pekko.persistence.state.DurableStateStoreRegistry
 import pekko.persistence.state.scaladsl.GetObjectResult
+import pekko.persistence.typed.DeleteEventsCompleted
+import pekko.persistence.typed.DeleteSnapshotsCompleted
+import pekko.persistence.typed.DeleteSnapshotsFailed
 import pekko.persistence.typed.PersistenceId
+import pekko.persistence.typed.SnapshotCompleted
 import pekko.persistence.typed.scaladsl.EventSourcedBehavior
 import pekko.persistence.typed.scaladsl.RetentionCriteria
 import pekko.persistence.typed.state.scaladsl.DurableStateBehavior
@@ -106,7 +110,7 @@ object RuntimePluginConfigSpec {
 
     lazy val config: Config = ConfigFactory.load(unresolvedConfig.withFallback(TestConfig.unresolvedConfig))
 
-    def apply(persistenceId: String): Behavior[Command] =
+    def apply(persistenceId: String): EventSourcedBehavior[Command, String, String] =
       EventSourcedBehavior[Command, String, String](
         PersistenceId.ofUniqueId(persistenceId),
         "",
@@ -320,6 +324,63 @@ class RuntimePluginConfigSpec
 
         assertSnapshot(eventSourced1, "j1m1")
         assertSnapshot(eventSourced2, "j2m1")
+      }
+    }
+
+    "honor the single-snapshot retention opt-in on the configured snapshot plugin" in {
+      for ((fixture, optIn, expectedRemaining) <- Seq(
+          (eventSourced1, false, Seq(3L, 4L, 5L, 6L, 7L)),
+          (eventSourced2, true, Seq(7L)))) {
+        // A runtime plugin's configuration is fixed when its ID is first loaded.
+        val snapshotPluginId = s"${fixture.configKey}.retention-snapshot"
+        val overrides =
+          if (optIn) ConfigFactory.parseString("only-one-snapshot = true") else ConfigFactory.empty()
+        val snapshotConfig = overrides
+          .withFallback(fixture.config.getConfig(s"${fixture.configKey}.snapshot"))
+          .atPath(snapshotPluginId)
+          .withFallback(fixture.config)
+
+        val committed = createTestProbe[Done]()
+        val deletedEvents = createTestProbe[Long]()
+        val takenSnapshots = createTestProbe[Long]()
+        val deletedSnapshots = createTestProbe[Either[Throwable, DeleteSnapshotsCompleted]]()
+        val pid = "retention-" + fixture.configKey
+        val actor = spawn(
+          fixture(pid)
+            .withSnapshotPluginId(snapshotPluginId)
+            .withSnapshotPluginConfig(Some(snapshotConfig))
+            .withRetention(RetentionCriteria.snapshotEvery(2, 2).withDeleteEventsOnSnapshot)
+            .receiveSignal {
+              case (_, DeleteEventsCompleted(toSequenceNr)) => deletedEvents.ref ! toSequenceNr
+              case (_, SnapshotCompleted(metadata))         => takenSnapshots.ref ! metadata.sequenceNr
+              case (_, signal: DeleteSnapshotsCompleted)    => deletedSnapshots.ref ! Right(signal)
+              case (_, DeleteSnapshotsFailed(_, failure))   => deletedSnapshots.ref ! Left(failure)
+            })
+
+        for (i <- 1 to 6) {
+          actor ! EventSourced.Save(i.toString, committed.ref)
+          committed.expectMessage(Done)
+          if (i % 2 == 0) {
+            takenSnapshots.expectMessage(i.toLong)
+            if (optIn) deletedEvents.expectMessage(i.toLong)
+          }
+        }
+        if (!optIn) {
+          deletedEvents.expectMessage(2L)
+          // A completion from the real snapshot store proves the conservative path still requests deletion.
+          deletedSnapshots.receiveMessage().fold(fail("retention snapshot deletion failed", _), _ => ())
+        }
+
+        // A tail event makes the opt-in control nonempty, so a query of the wrong store cannot pass.
+        actor ! EventSourced.Save("7", committed.ref)
+        committed.expectMessage(Done)
+        val readJournal =
+          PersistenceQuery(system).readJournalFor[R2dbcReadJournal](s"${fixture.configKey}.query", fixture.config)
+        val remaining = readJournal.currentEventsByPersistenceId(pid, 1L, 7L)
+          .map(_.sequenceNr)
+          .runWith(Sink.seq)
+          .futureValue
+        remaining shouldBe expectedRemaining
       }
     }
 
