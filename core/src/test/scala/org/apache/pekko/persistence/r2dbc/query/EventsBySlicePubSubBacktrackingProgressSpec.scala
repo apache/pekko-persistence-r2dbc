@@ -61,9 +61,17 @@ object EventsBySlicePubSubBacktrackingProgressSpec {
       journal.publish-events = on
       query {
         refresh-interval = 200 millis
-        # The events that are written during the tests are not emitted by the database query, only via pub-sub. The
-        # tests can't pass by receiving them from the query, however slow the test run is.
+        # The events that are written during the tests are not emitted by the database queries, only via pub-sub.
+        # The tests can't pass by receiving them from the database, however slow the test run is.
         behind-current-time = 5 minutes
+        backtracking {
+          # Backtracking can't emit them either. A backtracking round that starts when the query is caught up reads
+          # up to this long before the database time, which is past the position of the database query.
+          behind-current-time = 5 minutes
+          # more than backtracking.behind-current-time plus the duration of a test: a published event is that far
+          # ahead of the progress of the latest backtracking round
+          window = 15 minutes
+        }
       }
     }
     # for waiting on the backtracking progress

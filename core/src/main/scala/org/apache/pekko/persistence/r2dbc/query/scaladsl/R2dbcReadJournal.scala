@@ -380,11 +380,19 @@ final class R2dbcReadJournal(system: ExtendedActorSystem, config: Config, cfgPat
    * The events are read from the given offset, not from the min timestamp of the snapshots (as in the original Akka
    * implementation). Entities without a snapshot, or with a snapshot that was not found by the snapshot query, can have
    * events before that timestamp and those would otherwise be missed.
+   *
+   * The entry of a persistence id is kept until both the normal queries and the backtracking queries have read past
+   * its snapshot. Either of them can be first: backtracking reads behind the normal queries, but a backtracking round
+   * that starts when the query is caught up reads up to `backtracking.behind-current-time`, which can be ahead of
+   * the `behind-current-time` of the normal queries.
    */
   private def filterEventsBeforeSnapshots[Event](
       snapshotOffsets: Map[String, (Long, Instant)],
       backtrackingEnabled: Boolean): EventEnvelope[Event] => Boolean = {
     var _snapshotOffsets = snapshotOffsets
+    // persistence ids for which the normal queries, or the backtracking queries, have read past the snapshot
+    var passedByQuery = Set.empty[String]
+    var passedByBacktracking = Set.empty[String]
     env => {
       if (_snapshotOffsets.isEmpty)
         true
@@ -392,11 +400,18 @@ final class R2dbcReadJournal(system: ExtendedActorSystem, config: Config, cfgPat
         _snapshotOffsets.get(env.persistenceId) match {
           case None                     => true
           case Some((snapshotSeqNr, _)) =>
-            // release memory by removing from the _snapshotOffsets Map
-            if (env.sequenceNr == snapshotSeqNr &&
-              ((backtrackingEnabled && env.source == EnvelopeOrigin.SourceBacktracking) ||
-              (!backtrackingEnabled && env.source == EnvelopeOrigin.SourceQuery))) {
-              _snapshotOffsets -= env.persistenceId
+            if (env.sequenceNr >= snapshotSeqNr) {
+              if (env.source == EnvelopeOrigin.SourceQuery) passedByQuery += env.persistenceId
+              else if (env.source == EnvelopeOrigin.SourceBacktracking) passedByBacktracking += env.persistenceId
+
+              // release memory by removing from the _snapshotOffsets Map, but not before the slower of the two
+              // has passed, because it would emit the events before the snapshot
+              if (passedByQuery.contains(env.persistenceId) &&
+                (!backtrackingEnabled || passedByBacktracking.contains(env.persistenceId))) {
+                _snapshotOffsets -= env.persistenceId
+                passedByQuery -= env.persistenceId
+                passedByBacktracking -= env.persistenceId
+              }
             }
 
             env.sequenceNr > snapshotSeqNr

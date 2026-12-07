@@ -32,6 +32,7 @@ import pekko.NotUsed
 import pekko.actor.testkit.typed.scaladsl.LogCapturing
 import pekko.actor.testkit.typed.scaladsl.ScalaTestWithActorTestKit
 import pekko.persistence.query.NoOffset
+import pekko.persistence.query.Offset
 import pekko.persistence.query.TimestampOffset
 import pekko.persistence.r2dbc.QuerySettings
 import pekko.persistence.r2dbc.internal.BySliceQuery.Buckets.Bucket
@@ -75,6 +76,21 @@ object BySliceQueryProgressMarkerSpec {
       toTimestamp: Option[Instant],
       behindCurrentTime: FiniteDuration,
       backtracking: Boolean)
+
+  /**
+   * The rows of a query like the database would select them from the stored rows: in the time range of the query,
+   * before the clock of the database connection minus `behindCurrentTime`, ordered and limited to a page.
+   */
+  def select(stored: immutable.Seq[TestRow], connectionClock: Instant)(query: Query): immutable.Seq[TestRow] =
+    stored
+      .filter { row =>
+        !row.dbTimestamp.isBefore(query.fromTimestamp) &&
+        query.toTimestamp.forall(to => !row.dbTimestamp.isAfter(to)) &&
+        (query.behindCurrentTime == Duration.Zero ||
+        row.dbTimestamp.isBefore(connectionClock.minus(query.behindCurrentTime.toJava)))
+      }
+      .sortBy(row => (row.dbTimestamp, row.seqNr))
+      .take(BufferSize)
 
   /**
    * Records the queries. The rows of a query are given by `rows`, and the bucket counts by `buckets`.
@@ -123,6 +139,10 @@ class BySliceQueryProgressMarkerSpec
   import BySliceQueryProgressMarkerSpec._
 
   private val settings = QuerySettings(system.settings.config.getConfig("pekko.persistence.r2dbc.query"))
+  private val zeroBacktrackingDelaySettings = QuerySettings(
+    ConfigFactory
+      .parseString("backtracking.behind-current-time = 0 s")
+      .withFallback(system.settings.config.getConfig("pekko.persistence.r2dbc.query")))
   private val log = LoggerFactory.getLogger(getClass)
 
   private val entityType = "TestEntity"
@@ -132,7 +152,12 @@ class BySliceQueryProgressMarkerSpec
   private val eventTime = clockTime.minus(settings.backtrackingWindow.toJava.multipliedBy(10))
   private val row1 = TestRow(s"$entityType|a", 1L, eventTime)
 
-  private class Setup(dao: TestDao, withProgressMarker: Boolean = true) {
+  // `clock` is what the database clock returns each time a caught-up backtracking round reads it
+  private class Setup(
+      dao: TestDao,
+      withProgressMarker: Boolean = true,
+      settings: QuerySettings = settings,
+      clock: Int => Instant = _ => clockTime) {
     val clockReads = new AtomicInteger
 
     private val progressMarker =
@@ -141,10 +166,7 @@ class BySliceQueryProgressMarkerSpec
           BySliceQuery.ProgressMarker[TestEnvelope](
             create = (_, _, timestamp) => TestEnvelope(TimestampOffset(timestamp, timestamp, Map.empty), None),
             isMarker = _.isMarker,
-            behindCurrentTimeClock = () => {
-              clockReads.incrementAndGet()
-              Future.successful(clockTime)
-            }))
+            behindCurrentTimeClock = () => Future.successful(clock(clockReads.incrementAndGet()))))
       else None
 
     private val bySliceQuery = new BySliceQuery[TestRow, TestEnvelope](
@@ -155,14 +177,14 @@ class BySliceQueryProgressMarkerSpec
       log,
       progressMarker)(system.executionContext)
 
-    def liveBySlices(): Source[TestEnvelope, NotUsed] =
-      bySliceQuery.liveBySlices("test", entityType, 0, 1023, NoOffset)
+    def liveBySlices(offset: Offset = NoOffset): Source[TestEnvelope, NotUsed] =
+      bySliceQuery.liveBySlices("test", entityType, 0, 1023, offset)
 
     // runs the query until the condition is fulfilled, and returns the envelopes that were emitted
-    def runUntil(condition: => Boolean): Vector[TestEnvelope] = {
+    def runUntil(condition: => Boolean, offset: Offset = NoOffset): Vector[TestEnvelope] = {
       val emitted = new ConcurrentLinkedQueue[TestEnvelope]
       val killSwitch =
-        liveBySlices()
+        liveBySlices(offset)
           .viaMat(KillSwitches.single)(Keep.right)
           .to(Sink.foreach(emitted.add))
           .run()
@@ -173,8 +195,36 @@ class BySliceQueryProgressMarkerSpec
   }
 
   // the stored row is returned by all queries that include its timestamp, like the database would
-  private def storedRow(query: Query): immutable.Seq[TestRow] =
-    if (query.fromTimestamp.isAfter(row1.dbTimestamp)) Nil else List(row1)
+  private def storedRow(query: Query): immutable.Seq[TestRow] = select(List(row1), clockTime)(query)
+
+  // the queries of a backtracking round that started when the query was caught up
+  private def caughtUpRoundQueries(dao: TestDao): Vector[Query] =
+    dao.backtrackingQueries.filter(_.behindCurrentTime == Duration.Zero)
+
+  // The query is started from an offset, with rows in two buckets before it. The bucket counts say that each bucket
+  // has enough rows for a full query, but there are fewer rows in the first bucket, as if rows were deleted after
+  // counting. The first backtracking round is limited to the first bucket and completes there. The caught-up round
+  // that follows is first limited to the second bucket.
+  private class BucketsSetup(rowsInSecondBucket: Int) {
+    val offset = TimestampOffset(eventTime, Map.empty)
+    private val firstBucket = (eventTime.getEpochSecond - 100) / 10 * 10
+    private val secondBucket = firstBucket + 20
+    val secondBucketEnd = Instant.ofEpochSecond(secondBucket + BySliceQuery.Buckets.BucketDurationSeconds)
+
+    private def rowsInBucket(bucket: Long, name: String, count: Int) = (1 to count).map { n =>
+      TestRow(s"$entityType|$name$n", 1L, Instant.ofEpochSecond(bucket + 1).plusMillis(n.toLong))
+    }
+    val storedRows = rowsInBucket(firstBucket, "a", BufferSize - 3) ++
+      rowsInBucket(secondBucket, "b", rowsInSecondBucket)
+
+    val dao = new TestDao(
+      select(storedRows, clockTime),
+      buckets = List(Bucket(firstBucket, BufferSize.toLong), Bucket(secondBucket, BufferSize.toLong)))
+    // the clock is different each time it is read, to tell the cutoffs of the rounds apart
+    private def clock(n: Int): Instant = clockTime.plusSeconds(n.toLong)
+    def cutoff(n: Int): Instant = clock(n).minus(backtrackingBehindCurrentTime)
+    val setup = new Setup(dao, clock = clock)
+  }
 
   "BySliceQuery backtracking progress" should {
 
@@ -197,10 +247,11 @@ class BySliceQueryProgressMarkerSpec
       marker.offset.timestamp shouldBe clockTime.minus(backtrackingBehindCurrentTime)
       setup.clockReads.get shouldBe 1
 
-      // that round wasn't stopped at the latest event, the database query has read up to the progress
+      // That round wasn't stopped at the latest event. The progress is the upper bound that the database query
+      // had, and not a time that the database connection of that query evaluated with its own clock.
       val caughtUpRound = dao.backtrackingQueries.last
-      caughtUpRound.toTimestamp shouldBe None
-      caughtUpRound.behindCurrentTime shouldBe settings.backtrackingBehindCurrentTime
+      caughtUpRound.toTimestamp shouldBe Some(marker.offset.timestamp)
+      caughtUpRound.behindCurrentTime shouldBe Duration.Zero
 
       // and the progress didn't change the position of the query
       eventually {
@@ -209,6 +260,77 @@ class BySliceQueryProgressMarkerSpec
       dao.normalQueries.last.fromTimestamp shouldBe eventTime
 
       probe.cancel()
+    }
+
+    "be the upper bound of the database queries when the clocks of the database connections differ" in {
+      // The clock that is read for the second caught-up round is behind the one of the first round, and the
+      // connections that run the queries are behind both. Each round must only report what its queries have read.
+      val firstCutoff = clockTime.minus(backtrackingBehindCurrentTime)
+      val secondCutoff = firstCutoff.minusSeconds(5)
+      val connectionClock = clockTime.minusSeconds(30)
+      // only within the reported range if the range is bound by the clock that was read for the round
+      val lateRow = TestRow(s"$entityType|b", 1L, firstCutoff.minusSeconds(1))
+      val dao = new TestDao(select(List(row1, lateRow), connectionClock))
+      val setup = new Setup(dao, clock = n => if (n == 1) clockTime else clockTime.minusSeconds(5))
+
+      val emitted = setup.runUntil(setup.clockReads.get >= 3)
+
+      val markers = emitted.filter(_.isMarker).map(_.offset.timestamp)
+      markers.take(2) shouldBe Vector(firstCutoff, secondCutoff)
+      // each round reported the upper bound of its last query, which found the rows up to it
+      val rounds = caughtUpRoundQueries(dao)
+      rounds.take(2).map(_.toTimestamp) shouldBe Vector(Some(firstCutoff), Some(secondCutoff))
+      val lateRowIndex = emitted.indexWhere(_.row.contains(lateRow))
+      lateRowIndex should be >= 0
+      lateRowIndex should be < emitted.indexWhere(_.isMarker)
+    }
+
+    "be emitted when the round was first limited by the bucket counts and then has read up to its cutoff" in
+    new BucketsSetup(rowsInSecondBucket = BufferSize) {
+      val emitted = setup.runUntil(setup.clockReads.get >= 2, offset)
+
+      // the first caught-up round: limited to the second bucket, and then from there to the cutoff of that round
+      caughtUpRoundQueries(dao).take(2).map(_.toTimestamp) shouldBe Vector(Some(secondBucketEnd), Some(cutoff(1)))
+      // all rows of the round are emitted before its progress
+      val markerIndex = emitted.indexWhere(_.isMarker)
+      emitted(markerIndex).offset.timestamp shouldBe cutoff(1)
+      emitted.take(markerIndex).flatMap(_.row) shouldBe storedRows
+    }
+
+    "not be emitted when the last query of the round was limited by the bucket counts" in
+    new BucketsSetup(rowsInSecondBucket = BufferSize - 4) {
+      // The query that is limited to the second bucket doesn't find a full page, which completes the first caught-up
+      // round before it has read up to its cutoff.
+      val emitted = setup.runUntil(setup.clockReads.get >= 3, offset)
+
+      // the second caught-up round starts after the buckets and has its own cutoff
+      caughtUpRoundQueries(dao).take(2).map(_.toTimestamp) shouldBe Vector(Some(secondBucketEnd), Some(cutoff(2)))
+      // no progress from the first round
+      val markerIndex = emitted.indexWhere(_.isMarker)
+      emitted(markerIndex).offset.timestamp shouldBe cutoff(2)
+      emitted.take(markerIndex).flatMap(_.row) shouldBe storedRows
+    }
+
+    "bound the caught-up round when backtracking.behind-current-time is zero" in {
+      // A committed row with a timestamp ahead of the database time, as with app timestamps and a JVM clock that is
+      // ahead of the database. With a zero delay the database query has no behind-current-time condition, so only
+      // the upper bound of the round keeps the row out of the round.
+      val rowAhead = TestRow(s"$entityType|b", 1L, clockTime.plusSeconds(60))
+      val dao = new TestDao(select(List(row1, rowAhead), clockTime))
+      val setup = new Setup(dao, settings = zeroBacktrackingDelaySettings)
+
+      val emitted = setup.runUntil(setup.clockReads.get >= 3)
+
+      val markers = emitted.filter(_.isMarker)
+      markers should not be empty
+      markers.foreach(_.offset.timestamp shouldBe clockTime)
+      // not emitted by backtracking, which would move the backtracking position past the progress
+      emitted.flatMap(_.row) should not contain rowAhead
+      dao.backtrackingQueries.foreach { q =>
+        q.behindCurrentTime shouldBe Duration.Zero
+        q.toTimestamp should not be empty
+        q.toTimestamp.get.isAfter(clockTime) shouldBe false
+      }
     }
 
     "not be emitted when the query before the backtracking round found rows" in {
