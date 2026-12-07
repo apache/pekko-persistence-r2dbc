@@ -67,7 +67,13 @@ import org.slf4j.Logger
       // upper bound, instead of stopping at `latest` and instead of the behind-current-time condition that each
       // database query would evaluate with its own clock. When the round completes with a query that had this upper
       // bound, all events up to it have been read by backtracking.
-      backtrackingCutoff: Option[Instant] = None) {
+      backtrackingCutoff: Option[Instant] = None,
+      // Defined in such a round once it has read a row after `latest`: the backtracking position, and its seen
+      // count, from before that row. `latestBacktracking` is then only the position of the queries of the round,
+      // and this is restored when the round completes. The following rounds start from there, as if the round had
+      // stopped at `latest`, because an event with an earlier timestamp than the rows after `latest` can become
+      // visible later, when its transaction is committed late.
+      backtrackingRecovery: Option[(TimestampOffset, Int)] = None) {
 
     def backtracking: Boolean = backtrackingCount > 0
 
@@ -364,10 +370,19 @@ import org.slf4j.Logger
         val newSeenCount =
           if (offset.timestamp == state.latestBacktracking.timestamp) state.latestBacktrackingSeenCount + 1 else 1
 
+        // Only a caught-up round reads rows after `latest`. The rows are in timestamp order, so the position before
+        // the first of them is the one that a round that stops at `latest` would have ended with.
+        val recovery =
+          if (state.backtrackingRecovery.isEmpty && offset.timestamp.isAfter(state.latest.timestamp))
+            Some((state.latestBacktracking, state.latestBacktrackingSeenCount))
+          else
+            state.backtrackingRecovery
+
         state.copy(
           latestBacktracking = offset,
           latestBacktrackingSeenCount = newSeenCount,
-          rowCount = state.rowCount + 1)
+          rowCount = state.rowCount + 1,
+          backtrackingRecovery = recovery)
       } else {
         if (offset.timestamp.isBefore(state.latest.timestamp))
           throw new IllegalArgumentException(s"Unexpected offset [$offset] before latest [${state.latest}].")
@@ -493,7 +508,15 @@ import org.slf4j.Logger
             backtrackingCutoff = if (startsCaughtUpBacktrackingRound(state)) state.backtrackingCutoff else None)
         } else if (fromBacktracking) {
           // switch from backtracking
+          // The rows after `latest` that a caught-up round has read don't move the backtracking position, see
+          // QueryState.backtrackingRecovery. They are read again by the following rounds, until the normal query
+          // has read them.
+          val (latestBacktracking, latestBacktrackingSeenCount) =
+            state.backtrackingRecovery.getOrElse((state.latestBacktracking, state.latestBacktrackingSeenCount))
           state.copy(
+            latestBacktracking = latestBacktracking,
+            latestBacktrackingSeenCount = latestBacktrackingSeenCount,
+            backtrackingRecovery = None,
             rowCount = 0,
             rowCountSinceBacktracking = 0,
             queryCount = state.queryCount + 1,

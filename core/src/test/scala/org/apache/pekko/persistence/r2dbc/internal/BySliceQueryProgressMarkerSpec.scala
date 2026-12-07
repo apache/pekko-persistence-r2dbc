@@ -283,6 +283,9 @@ class BySliceQueryProgressMarkerSpec
       val lateRowIndex = emitted.indexWhere(_.row.contains(lateRow))
       lateRowIndex should be >= 0
       lateRowIndex should be < emitted.indexWhere(_.isMarker)
+      // The row is after the latest row of the normal queries, and reading it didn't move the backtracking position:
+      // the following rounds still read from the latest row of the normal queries.
+      rounds.foreach(_.fromTimestamp shouldBe row1.dbTimestamp)
     }
 
     "be emitted when the round was first limited by the bucket counts and then has read up to its cutoff" in

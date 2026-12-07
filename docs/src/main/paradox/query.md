@@ -205,14 +205,21 @@ the backtracking window. To know the current database time, the time is read fro
 small query before each such round of backtracking queries, which is at most once per `refresh-interval`.
 
 After starting a query there is no backtracking position until the first backtracking queries have completed.
-Events that are published before that are dropped and emitted by the database query instead, so the latency of
-the first events can be up to the `refresh-interval`:
+Events that are published before that are dropped and emitted by the database query instead. Their latency is
+that of the database query: an event is read once it is older than
+`pekko.persistence.r2dbc.query.behind-current-time`, by the next query, and the queries run with the
+`refresh-interval` when there are no new events.
 
 * When starting from a stored offset, the backtracking queries run directly after the first database query,
   once the query has read all events.
 * When starting without an offset, backtracking doesn't start until the query has read a first event from the
   database. In an empty journal, or for slices without any events, the events are emitted by the database query
   until then.
+
+The backtracking position is how far the backtracking queries have read. It is not a guarantee that there are no
+earlier events: an event from a transaction that is committed late was not visible to those queries. The
+backtracking queries find such an event later, like before, because they keep reading from before the latest
+event of the database query.
 
 This only applies when backtracking is enabled.
 
