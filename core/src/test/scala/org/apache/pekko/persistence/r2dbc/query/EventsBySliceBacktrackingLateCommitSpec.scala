@@ -27,6 +27,7 @@ import org.apache.pekko
 import pekko.actor.testkit.typed.scaladsl.LogCapturing
 import pekko.actor.testkit.typed.scaladsl.ScalaTestWithActorTestKit
 import pekko.actor.typed.ActorSystem
+import pekko.persistence.query.NoOffset
 import pekko.persistence.query.PersistenceQuery
 import pekko.persistence.query.TimestampOffset
 import pekko.persistence.query.typed.EventEnvelope
@@ -44,6 +45,7 @@ import pekko.persistence.r2dbc.internal.Sql.DialectInterpolation
 import pekko.persistence.r2dbc.query.scaladsl.R2dbcReadJournal
 import pekko.persistence.typed.PersistenceId
 import pekko.serialization.SerializationExtension
+import pekko.stream.scaladsl.Sink
 import pekko.stream.testkit.TestSubscriber
 import pekko.stream.testkit.scaladsl.TestSink
 
@@ -117,10 +119,6 @@ class EventsBySliceBacktrackingLateCommitSpec
   "eventsBySlices backtracking" should {
 
     "find an event that is committed after backtracking has read a later event, before the normal queries" in {
-      // The test holds a transaction open while other connections read and write the journal table. That is how
-      // PostgreSQL makes a late commit visible; H2 would wait for a table lock instead.
-      if (settings.dialect != Dialect.Postgres) pending
-
       val entityType = nextEntityType()
       val lateCommitPid = nextPid(entityType)
       val otherPid = nextPid(entityType)
@@ -132,6 +130,13 @@ class EventsBySliceBacktrackingLateCommitSpec
       // old enough for the normal queries until 10 seconds from now.
       val lateCommitTimestamp = now.minusSeconds(10)
       val otherTimestamp = now.minusSeconds(9)
+
+      // The first query of the read journal may create the tables and indexes (H2), which would wait for the open
+      // transaction below.
+      query
+        .currentEventsBySlices[String](entityType, 0, persistenceExt.numberOfSlices - 1, NoOffset)
+        .runWith(Sink.ignore)
+        .futureValue
 
       // the transaction of the earlier event is still open when the later event of another entity is committed
       val connection = await(Mono.from(connectionFactoryProvider.create()))
