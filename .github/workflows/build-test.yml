@@ -17,6 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       versions: ${{ steps.select.outputs.versions }}
+      readme-only: ${{ steps.pr-scope.outputs.readme-only }}
     steps:
       - name: Checkout
         if: github.event_name == 'pull_request'
@@ -55,9 +56,22 @@ jobs:
           echo "Scala versions: $versions"
           echo "versions=$versions" >> "$GITHUB_OUTPUT"
 
+      - name: Classify pull request scope
+        id: pr-scope
+        if: github.event_name == 'pull_request'
+        run: |
+          # Look at the same merge tree as Select Scala versions; use full validation on any doubt.
+          readme_modification=$'^:100644 100644 [0-9a-f]+ [0-9a-f]+ M\tREADME[.]md$'
+          if changes=$(git diff --raw --no-renames --ignore-submodules=none HEAD^1 HEAD --) &&
+              [[ "$changes" =~ $readme_modification ]]; then
+            echo "readme-only=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::Root README-only change; skipping compile and database tests."
+          fi
+
   compile:
     name: Test and compile
     needs: scala-versions
+    if: needs.scala-versions.outputs.readme-only != 'true'
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -89,6 +103,7 @@ jobs:
         run: sbt ${{ matrix.SCALA_VERSION }} test:compile
 
   test-postgres:
+    needs: scala-versions
     name: Run test with Postgres
     runs-on: ubuntu-latest
     strategy:
@@ -96,7 +111,10 @@ jobs:
         SCALA_VERSION: [ scala213, scala3 ]
         JAVA_VERSION: [ 17 ]
     # integration tests only run for the published Scala versions
-    if: github.repository == 'apache/pekko-persistence-r2dbc' && github.event_name != 'schedule'
+    if: >-
+      ${{ !cancelled() && github.repository == 'apache/pekko-persistence-r2dbc' &&
+          github.event_name != 'schedule' &&
+          needs.scala-versions.outputs.readme-only != 'true' }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -147,6 +165,7 @@ jobs:
         run: sbt ${{ matrix.SCALA_VERSION }} test
 
   test-postgres-jsonb:
+    needs: scala-versions
     name: Run test with Postgres (JSONB)
     runs-on: ubuntu-latest
     strategy:
@@ -154,7 +173,10 @@ jobs:
         SCALA_VERSION: [ scala213, scala3 ]
         JAVA_VERSION: [ 17 ]
     # integration tests only run for the published Scala versions
-    if: github.repository == 'apache/pekko-persistence-r2dbc' && github.event_name != 'schedule'
+    if: >-
+      ${{ !cancelled() && github.repository == 'apache/pekko-persistence-r2dbc' &&
+          github.event_name != 'schedule' &&
+          needs.scala-versions.outputs.readme-only != 'true' }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -202,6 +224,7 @@ jobs:
           sbt -Dpekko.persistence.r2dbc.journal.payload-column-type=JSONB -Dpekko.persistence.r2dbc.snapshot.payload-column-type=JSONB -Dpekko.persistence.r2dbc.state.payload-column-type=JSONB "core/testOnly *persistence.r2dbc.PayloadSpec"
 
   test-yugabyte:
+    needs: scala-versions
     name: Run tests with Yugabyte
     runs-on: ubuntu-latest
     strategy:
@@ -209,7 +232,10 @@ jobs:
         SCALA_VERSION: [ scala213, scala3 ]
         JAVA_VERSION: [ 17 ]
     # integration tests only run for the published Scala versions
-    if: github.repository == 'apache/pekko-persistence-r2dbc' && github.event_name != 'schedule'
+    if: >-
+      ${{ !cancelled() && github.repository == 'apache/pekko-persistence-r2dbc' &&
+          github.event_name != 'schedule' &&
+          needs.scala-versions.outputs.readme-only != 'true' }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -260,6 +286,7 @@ jobs:
         run: sbt -Dpekko.persistence.r2dbc.dialect=yugabyte ${{ matrix.SCALA_VERSION }} test
 
   test-mysql:
+    needs: scala-versions
     name: Run tests with MySQL
     runs-on: ubuntu-latest
     strategy:
@@ -267,7 +294,10 @@ jobs:
         SCALA_VERSION: [ scala213, scala3 ]
         JAVA_VERSION: [ 17, 21 ]
     # integration tests only run for the published Scala versions
-    if: github.repository == 'apache/pekko-persistence-r2dbc' && github.event_name != 'schedule'
+    if: >-
+      ${{ !cancelled() && github.repository == 'apache/pekko-persistence-r2dbc' &&
+          github.event_name != 'schedule' &&
+          needs.scala-versions.outputs.readme-only != 'true' }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -318,6 +348,7 @@ jobs:
         run: sbt -Dpekko.persistence.r2dbc.dialect=mysql ${{ matrix.SCALA_VERSION }} ${{ matrix.COMPILE_ONLY && 'Test/compile' || 'test' }}
 
   test-mariadb:
+    needs: scala-versions
     name: Run tests with MariaDB
     runs-on: ubuntu-latest
     strategy:
@@ -325,7 +356,10 @@ jobs:
         SCALA_VERSION: [ scala213, scala3 ]
         JAVA_VERSION: [ 17, 21 ]
     # integration tests only run for the published Scala versions
-    if: github.repository == 'apache/pekko-persistence-r2dbc' && github.event_name != 'schedule'
+    if: >-
+      ${{ !cancelled() && github.repository == 'apache/pekko-persistence-r2dbc' &&
+          github.event_name != 'schedule' &&
+          needs.scala-versions.outputs.readme-only != 'true' }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -376,6 +410,7 @@ jobs:
         run: sbt -Dpekko.persistence.r2dbc.dialect=mariadb ${{ matrix.SCALA_VERSION }} ${{ matrix.COMPILE_ONLY && 'Test/compile' || 'test' }}
 
   test-oracle:
+    needs: scala-versions
     name: Run tests with Oracle
     runs-on: ubuntu-latest
     strategy:
@@ -383,7 +418,10 @@ jobs:
         SCALA_VERSION: [ scala213, scala3 ]
         JAVA_VERSION: [ 17, 21 ]
     # integration tests only run for the published Scala versions
-    if: github.repository == 'apache/pekko-persistence-r2dbc' && github.event_name != 'schedule'
+    if: >-
+      ${{ !cancelled() && github.repository == 'apache/pekko-persistence-r2dbc' &&
+          github.event_name != 'schedule' &&
+          needs.scala-versions.outputs.readme-only != 'true' }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -438,6 +476,7 @@ jobs:
         run: sbt -Dpekko.persistence.r2dbc.dialect=oracle ${{ matrix.SCALA_VERSION }} ${{ matrix.COMPILE_ONLY && 'Test/compile' || 'test' }}
 
   test-h2:
+    needs: scala-versions
     name: Run tests with H2
     runs-on: ${{ matrix.OS }}
     strategy:
@@ -450,7 +489,9 @@ jobs:
           - OS: windows-2025
             SCALA_VERSION: 2.13
             JAVA_VERSION: 17
-    if: github.repository == 'apache/pekko-persistence-r2dbc'
+    if: >-
+      ${{ !cancelled() && github.repository == 'apache/pekko-persistence-r2dbc' &&
+          needs.scala-versions.outputs.readme-only != 'true' }}
     defaults:
       run:
         shell: bash
