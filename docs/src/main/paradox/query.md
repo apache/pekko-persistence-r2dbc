@@ -190,6 +190,60 @@ pekko.persistence.r2dbc.journal.publish-events = off
 
 If you use many queries or Projection instances you should consider adjusting the `pekko.persistence.r2dbc.journal.publish-events-number-of-topics` configuration, see @ref:[Configuration](#configuration).
 
+### Published events and backtracking
+
+A published event is only emitted if it is not too far ahead of what the backtracking queries have read. It is
+dropped if its timestamp is more than `pekko.persistence.r2dbc.query.backtracking.window` after the backtracking
+position, and it is then emitted later by the database query, like any event that wasn't received via pub-sub.
+This makes sure that the consumer doesn't move its offset far ahead of events that backtracking may still find.
+
+The backtracking position is the timestamp of the latest event from backtracking. It doesn't move when there are
+no new events. After an idle period that is longer than the backtracking window the published events are therefore
+dropped, until backtracking has emitted a new event. After starting a query there is no backtracking position, and
+all published events are dropped, until backtracking has emitted a first event. No events are lost by this, the
+dropped events are emitted by the database query. Their latency is that of the database query: an event is read
+once it is older than `pekko.persistence.r2dbc.query.behind-current-time`, by the next query, and the queries run
+with the `refresh-interval` when there are no new events.
+
+#### Backtracking progress when idle
+
+To not drop the published events after an idle period, and after a start, you can enable:
+
+```hocon
+pekko.persistence.r2dbc.query.backtracking-progress-when-idle = on
+```
+
+It is disabled by default. When it is enabled the backtracking position also moves forward when there are no new
+events: when the query has read all events, the backtracking queries also read up to the current
+database time minus `pekko.persistence.r2dbc.query.backtracking.behind-current-time`, and that time becomes the
+backtracking position. Published events are therefore also emitted directly after an idle period that is longer than
+the backtracking window. To know the current database time, the time is read from the database with one additional
+small query before each such round of backtracking queries, which is at most once per `refresh-interval`.
+
+Those backtracking queries read further than the database query has read. If
+`pekko.persistence.r2dbc.query.behind-current-time` is larger than
+`pekko.persistence.r2dbc.query.backtracking.behind-current-time` they can emit an event from backtracking, without
+payload, before the database query emits it, and repeatedly until the database query has emitted it.
+
+After starting a query there is no backtracking position until the first backtracking queries have completed.
+Events that are published before that are dropped and emitted by the database query instead. Their latency is
+that of the database query: an event is read once it is older than
+`pekko.persistence.r2dbc.query.behind-current-time`, by the next query, and the queries run with the
+`refresh-interval` when there are no new events.
+
+* When starting from a stored offset, the backtracking queries run directly after the first database query,
+  once the query has read all events.
+* When starting without an offset, backtracking doesn't start until the query has read a first event from the
+  database. In an empty journal, or for slices without any events, the events are emitted by the database query
+  until then.
+
+The backtracking position is how far the backtracking queries have read. It is not a guarantee that there are no
+earlier events: an event from a transaction that is committed late was not visible to those queries. The
+backtracking queries find such an event later, like before, because they keep reading from before the latest
+event of the database query.
+
+All of this only applies when backtracking is enabled.
+
 ## Durable state queries
 
 @apidoc[R2dbcDurableStateStore] implements the following @extref:[Persistence Queries](pekko:durable-state/persistence-query.html):
