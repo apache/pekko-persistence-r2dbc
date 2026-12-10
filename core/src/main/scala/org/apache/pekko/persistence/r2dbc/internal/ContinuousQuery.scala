@@ -15,6 +15,7 @@ package org.apache.pekko.persistence.r2dbc.internal
 
 import scala.concurrent.duration._
 import scala.concurrent.{ ExecutionContext, Future }
+import scala.util.control.NonFatal
 import scala.util.{ Failure, Success, Try }
 
 import org.apache.pekko
@@ -40,7 +41,27 @@ private[r2dbc] object ContinuousQuery {
       beforeQuery: S => Option[Future[S]] = (_: S) => None): Source[T, NotUsed] =
     Source.fromGraph(new ContinuousQuery[S, T](initialState, updateState, delayNextQuery, nextQuery, beforeQuery))
 
+  // A wake-up carries no query state. The extra query uses the same durable database cursor.
+  final case class Wakeups[S, T](
+      source: Source[Unit, NotUsed],
+      delay: FiniteDuration,
+      rateLimit: FiniteDuration,
+      canWake: S => Boolean,
+      nextQuery: S => (S, Option[Source[T, NotUsed]]))
+
+  def withWakeups[S, T](
+      initialState: S,
+      updateState: (S, T) => S,
+      delayNextQuery: S => Option[FiniteDuration],
+      nextQuery: S => (S, Option[Source[T, NotUsed]]),
+      beforeQuery: S => Option[Future[S]],
+      wakeups: Wakeups[S, T]): Source[T, NotUsed] =
+    Source.fromGraph(
+      new ContinuousQuery[S, T](initialState, updateState, delayNextQuery, nextQuery, beforeQuery, Some(wakeups)))
+
   private case object NextQuery
+  private case object WakeQuery
+  private case object WakeCooldown
 
   def adjustNextDelay(rowCount: Int, bufferSize: Int, fullDelay: FiniteDuration): Option[FiniteDuration] = {
     val lowerWatermark = math.max(1, bufferSize / 10)
@@ -76,9 +97,18 @@ final private[r2dbc] class ContinuousQuery[S, T](
     updateState: (S, T) => S,
     delayNextQuery: S => Option[FiniteDuration],
     nextQuery: S => (S, Option[Source[T, NotUsed]]),
-    beforeQuery: S => Option[Future[S]])
+    beforeQuery: S => Option[Future[S]],
+    wakeups: Option[ContinuousQuery.Wakeups[S, T]])
     extends GraphStage[SourceShape[T]] {
   import ContinuousQuery._
+
+  def this(
+      initialState: S,
+      updateState: (S, T) => S,
+      delayNextQuery: S => Option[FiniteDuration],
+      nextQuery: S => (S, Option[Source[T, NotUsed]]),
+      beforeQuery: S => Option[Future[S]]) =
+    this(initialState, updateState, delayNextQuery, nextQuery, beforeQuery, None)
 
   val out = Outlet[T]("continous.query.out")
   override def shape: SourceShape[T] = SourceShape(out)
@@ -90,6 +120,11 @@ final private[r2dbc] class ContinuousQuery[S, T](
       var state = initialState
       var nrElements = Long.MaxValue
       var subStreamFinished = false
+
+      private var wakeupIn: SubSinkInlet[Unit] = null
+      private var wakeupPending = false
+      private var fallbackDue = false
+      private var queryToRun = nextQuery
 
       private val beforeQueryCallback = getAsyncCallback[Try[S]] {
         case Success(newState) =>
@@ -105,32 +140,62 @@ final private[r2dbc] class ContinuousQuery[S, T](
       }
 
       override protected def onTimer(timerKey: Any): Unit = timerKey match {
-        case NextQuery => next()
+        case NextQuery =>
+          if (isTimerActive(WakeQuery)) cancelTimer(WakeQuery)
+          if (nrElements == Long.MaxValue) next()
+          else fallbackDue = true
+        case WakeQuery =>
+          wakeups.foreach { wakeup =>
+            if (nrElements == Long.MaxValue && isTimerActive(NextQuery) && wakeup.canWake(state)) {
+              // The ordinary timer still owns its original deadline.
+              scheduleOnce(WakeCooldown, wakeup.rateLimit)
+              beginQuery(wakeup.nextQuery)
+            }
+          }
+        case WakeCooldown => scheduleWakeupIfPending()
       }
+
+      private def scheduleWakeupIfPending(): Unit =
+        if (wakeupPending && nrElements == Long.MaxValue && isTimerActive(NextQuery) &&
+          !isTimerActive(WakeQuery) && !isTimerActive(WakeCooldown)) {
+          wakeups.foreach { wakeup =>
+            if (wakeup.canWake(state)) scheduleOnce(WakeQuery, wakeup.delay)
+          }
+        }
 
       def next(): Unit = {
         val delay =
-          if (nrElements == Long.MaxValue) None
+          if (nrElements == Long.MaxValue || fallbackDue) None
           else delayNextQuery(state)
 
         delay match {
           case Some(d) =>
             nrElements = Long.MaxValue
-            scheduleOnce(NextQuery, d)
-          case None =>
-            nrElements = 0
-            subStreamFinished = false
+            if (!isTimerActive(NextQuery)) scheduleOnce(NextQuery, d)
+            scheduleWakeupIfPending()
+          case None => beginQuery(nextQuery)
+        }
+      }
 
-            beforeQuery(state) match {
-              case None                    => runNextQuery()
-              case Some(beforeQueryFuture) =>
-                beforeQueryFuture.onComplete(beforeQueryCallback.invoke)(ExecutionContext.parasitic)
-            }
+      private def beginQuery(query: S => (S, Option[Source[T, NotUsed]])): Unit = {
+        nrElements = 0
+        subStreamFinished = false
+        fallbackDue = false
+        queryToRun = query
+        if (wakeupIn != null) {
+          wakeupPending = false
+          if (!wakeupIn.isClosed && !wakeupIn.hasBeenPulled) wakeupIn.pull()
+        }
+
+        beforeQuery(state) match {
+          case None                    => runNextQuery()
+          case Some(beforeQueryFuture) =>
+            beforeQueryFuture.onComplete(beforeQueryCallback.invoke)(ExecutionContext.parasitic)
         }
       }
 
       private def runNextQuery(): Unit = {
-        nextQuery(state) match {
+        queryToRun(state) match {
           case (newState, Some(source)) =>
             state = newState
             sinkIn = new SubSinkInlet[T]("queryIn")
@@ -168,9 +233,37 @@ final private[r2dbc] class ContinuousQuery[S, T](
         }
       }
 
-      override def preStart(): Unit =
-        // eager pull
+      override def preStart(): Unit = {
+        wakeups.foreach { wakeup =>
+          val in = new SubSinkInlet[Unit]("wakeups")
+          in.setHandler(new InHandler {
+            override def onPush(): Unit = {
+              in.grab()
+              // Pull again only when a query begins. Bursts coalesce while the database is busy.
+              wakeupPending = true
+              scheduleWakeupIfPending()
+            }
+
+            override def onUpstreamFinish(): Unit = ()
+
+            override def onUpstreamFailure(ex: Throwable): Unit =
+              log.debug("Ignoring failure of the optional query wake-up source: {}", ex.toString)
+          })
+          try {
+            interpreter.subFusingMaterializer.materialize(wakeup.source.to(in.sink))
+            wakeupIn = in
+          } catch {
+            case NonFatal(ex) =>
+              if (!in.isClosed) in.cancel()
+              log.debug("Could not start the optional query wake-up source: {}", ex.toString)
+          }
+        }
+        // eager database poll even without a successful notification subscription
         next()
+      }
+
+      override def postStop(): Unit =
+        if (wakeupIn != null && !wakeupIn.isClosed) wakeupIn.cancel()
 
       override def onPull(): Unit =
         nextRow match {
