@@ -210,6 +210,10 @@ final class QuerySettings(val config: Config) extends ConnectionSettings with Us
 
   val startFromSnapshotEnabled: Boolean = config.getBoolean("start-from-snapshot.enabled")
 
+  private[r2dbc] val deferSnapshotSliceOffsets: Boolean =
+    config.hasPath("start-from-snapshot.defer-slice-offsets") &&
+    config.getBoolean("start-from-snapshot.defer-slice-offsets")
+
   val snapshotsTable: String = config.getString("snapshot-table")
   val snapshotsTableWithSchema: String = schema.map(_ + ".").getOrElse("") + snapshotsTable
 

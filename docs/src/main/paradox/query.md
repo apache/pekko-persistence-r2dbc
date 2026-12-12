@@ -139,7 +139,7 @@ timestamps before the snapshots, but the events before the snapshots are not emi
 consumer doesn't have to process the events before the snapshots, not that fewer events are read from the database.
 
 The snapshot events are emitted before the ordinary events, and those can have earlier timestamps than the snapshots.
-The offsets of the emitted envelopes are therefore not increasing. A consumer that stores the offsets, and that is
+By default, the offsets of the emitted envelopes are therefore not increasing. A consumer that stores the offsets, and that is
 restarted before it has processed all the events after the snapshots, may resume from an offset after events that
 it hasn't seen yet. Run the query until it has caught up, for example with `currentEventsBySlicesStartingFromSnapshots`,
 before relying on the stored offsets.
@@ -160,9 +160,30 @@ configuration:
 pekko.persistence.r2dbc.query.start-from-snapshot.enabled = true
 ```
 
-Events published via `journal.publish-events` are not filtered by the snapshots, so an event with a sequence number
-before a snapshot may in rare cases be emitted. Such duplicates must be handled downstream, for example by the R2DBC
-Projection.
+Local R2DBC consumers can opt in to deferring offsets during the snapshot phase of these two slice queries:
+
+```hocon
+pekko.persistence.r2dbc.query.start-from-snapshot.defer-slice-offsets = true
+```
+
+With this option, each snapshot envelope retains the **input checkpoint's timestamp and seen map** (the zero
+checkpoint for `NoOffset`). Its event timestamp still identifies the time of the original snapshot event.
+For example, consider a consumer that starts at A:1, processes sequentially, and saves offsets after processing.
+If it receives snapshot A:2 before an older, already-stored event B:1 and stops after A:2, it resumes from A:1
+rather than the timestamp of A:2. B:1 remains reachable.
+Snapshots can be emitted again, including after saving an ordinary event's offset if its timestamp precedes
+a snapshot. A consumer must not discard distinct snapshots just because their offsets are equal. Snapshots can
+also be replaced between runs.
+
+After the snapshot phase the normal database event offsets apply. Live backtracking can still yield older offsets
+or duplicates. This option does not rewind an already-advanced checkpoint or restore deleted history.
+It is not an end-to-end guarantee for projections or gRPC; do not enable it on a read journal used by a gRPC producer
+with the current wire format.
+
+The opted-in live snapshot slice query polls the database instead of merging published events, so new events can
+take longer to appear. Ordinary `eventsBySlices` and the persistence-id APIs are unaffected. With the default
+setting, events published via `journal.publish-events` are not filtered by the snapshots, so an event with a
+sequence number at or before a snapshot may in rare cases be emitted. Such duplicates must be handled downstream.
 
 ## Publish events for lower latency of eventsBySlices
 
