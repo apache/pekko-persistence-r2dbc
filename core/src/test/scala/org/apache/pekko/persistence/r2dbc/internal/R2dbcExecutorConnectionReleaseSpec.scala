@@ -159,25 +159,23 @@ object R2dbcExecutorConnectionReleaseSpec {
   }
 
   /**
-   * Wraps a connection like `io.r2dbc.pool.PooledConnection`: closing it doesn't close the wrapped connection, as it
-   * would only be returned to the pool. `unwrapsTo` overrides what it unwraps to.
+   * A wrapped connection that unwraps to itself, to check that unwrapping stops instead of looping. Its transaction
+   * never begins, so that the call times out.
    */
-  final class PoolLikeConnection(underlying: Connection, unwrapsTo: Option[() => Connection] = None)
-      extends Connection
-      with Wrapped[Connection] {
+  final class SelfUnwrappingConnection extends Connection with Wrapped[Connection] {
 
     private val closeAttempts = new AtomicInteger
 
     def closeCount: Int = closeAttempts.get
 
-    override def unwrap(): Connection = unwrapsTo.fold(underlying)(_())
+    override def unwrap(): Connection = this
 
     override def close(): Publisher[Void] = {
       closeAttempts.incrementAndGet()
       Mono.empty[Void]()
     }
 
-    override def beginTransaction(): Publisher[Void] = underlying.beginTransaction()
+    override def beginTransaction(): Publisher[Void] = Mono.never[Void]()
 
     override def beginTransaction(definition: TransactionDefinition): Publisher[Void] = notImplemented()
     override def setAutoCommit(autoCommit: Boolean): Publisher[Void] = notImplemented()
@@ -351,9 +349,7 @@ class R2dbcExecutorConnectionReleaseSpec extends ScalaTestWithActorTestKit with 
     }
 
     "close the connection after timeout when it unwraps to itself" in {
-      val driverConnection = new FakeConnection(beginTransactionNever = true)
-      lazy val selfUnwrapping: PoolLikeConnection =
-        new PoolLikeConnection(driverConnection, unwrapsTo = Some(() => selfUnwrapping))
+      val selfUnwrapping = new SelfUnwrappingConnection
       val executor = new R2dbcExecutor(new FakeConnectionFactory(selfUnwrapping), log,
         logDbCallsExceeding = -1.millis, closeCallsExceeding = Some(100.millis))
 
