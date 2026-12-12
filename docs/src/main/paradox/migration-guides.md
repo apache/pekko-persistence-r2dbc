@@ -21,23 +21,26 @@ Apache Pekko Persistence R2DBC 1.0.0 is based on Akka Persistence R2DBC 0.7.7.
 
 ## MySQL time zone in 2.0.0
 
-Since 1.1.0 the plugin set the `connectionTimeZone` option of the MySQL driver to `SERVER`, so that the driver converted
-timestamps with the time zone of the server. Since 2.0.0 it sets `connectionTimeZone` to `UTC` and
-`forceConnectionTimeZoneToSession` to `true`, so that the database session uses UTC, see
-@ref:[MySQL](getting-started.md#mysql).
+Since 1.1.0 the plugin set the `connectionTimeZone` option of the MySQL driver to `SERVER` when the `driver` setting
+was `mysql`, so that the driver converted timestamps with the time zone of the server. With the MySQL driver only in the
+`url`, for example `r2dbc:mysql://`, `r2dbc:pool:mysql://` or `r2dbc:proxy:mysql://`, and the `driver` setting left
+at its default, it didn't set the option, and unless the `url` set it the driver converted timestamps with the time
+zone of the JVM.
 
-This also applies to MySQL URLs wrapped with `r2dbc:pool:` or `r2dbc:proxy:`. If you use one of these URLs, the change
-to UTC takes effect when upgrading to a version that supports wrapped URLs. Check the guidance below for timestamps
-written by earlier versions and correct any shifted rows if necessary.
+Since 2.0.0 it sets `connectionTimeZone` to `UTC` and `forceConnectionTimeZoneToSession` to `true` for every
+connection to the MySQL driver, set with the `driver` setting or in the `url`, also when the `url` wraps the driver with
+`r2dbc:pool:` or `r2dbc:proxy:`. The database session then uses UTC, see @ref:[MySQL](getting-started.md#mysql).
 
 SQL that runs on the plugin's connections, for example in a `ChangeHandler` of durable state, now sees `NOW()`,
 `CURRENT_TIMESTAMP` and `TIMESTAMP` values in UTC instead of in the time zone of the server.
 
 ### Timestamps stored by earlier versions
 
-If the driver could resolve the time zone of the server, rows written by earlier versions are read as the same instants
-after upgrading. Only timestamps in the local hour that is repeated when daylight saving time ends may have been stored
-one hour off.
+Which rows written by earlier versions are stored shifted depends on the time zone that the driver converted them with.
+
+With `connectionTimeZone=SERVER`, that is with `driver = "mysql"`, or a `url` that set it: if the driver could resolve
+the time zone of the server, rows written by earlier versions are read as the same instants after upgrading. Only
+timestamps in the local hour that is repeated when daylight saving time ends may have been stored one hour off.
 
 If the driver couldn't resolve the time zone of the server, it used the time zone of the JVM instead and logged a
 warning:
@@ -46,10 +49,16 @@ warning:
 The server timezone is unknown <EDT>, trying to use system default timezone
 ```
 
-This happens for abbreviations such as `EDT`, `CDT`, `PDT` or `AEST` in `@@system_time_zone`. If the time zone of the
-JVM is also different from the time zone of the server, all timestamps written by earlier versions are stored shifted by
-the difference between the two time zones, and are read shifted after upgrading. You can check it by comparing the
-latest timestamps with the current time in a UTC session, on a system that is writing events:
+This happens for abbreviations such as `EDT`, `CDT`, `PDT` or `AEST` in `@@system_time_zone`.
+
+Without `connectionTimeZone`, that is with the MySQL driver only in the `url` and no `connectionTimeZone` in it, the
+driver always used the time zone of the JVM, whether or not it could resolve the time zone of the server, and didn't
+log that warning.
+
+When the driver used the time zone of the JVM and it is different from the time zone of the server, all timestamps
+written by earlier versions are stored shifted by the difference between the two time zones, and are read shifted after
+upgrading. You can check it by comparing the latest timestamps with the current time in a UTC session, on a system that
+is writing events:
 
 ```sql
 SET time_zone = '+00:00';

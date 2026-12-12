@@ -16,6 +16,7 @@ package org.apache.pekko.persistence.r2dbc.internal
 import java.util.function.BiConsumer
 import java.util.function.BiFunction
 
+import scala.annotation.tailrec
 import scala.collection.mutable
 import scala.concurrent.ExecutionContext
 import scala.concurrent.Future
@@ -429,16 +430,46 @@ class R2dbcExecutor(
   private def closeAfterTimeout(connection: Connection): Unit = {
     log.warn("Timeout after [{}], will try to close connection", closeCallsExceeding.map(_.toCoarsest).getOrElse(""))
 
-    val done = connection match {
-      case wrapped: Wrapped[Connection] @unchecked => wrapped.unwrap().close.asFutureDone()
-      case _                                       => connection.close.asFutureDone()
-    }
+    val done = connectionToClose(connection).close.asFutureDone()
 
     done.onComplete {
       case Success(_) =>
         log.debug("Connection closed after timeout")
       case Failure(exc) =>
         log.debug("Tried to close connection after timeout, but {}", exc.toString)
+    }
+  }
+
+  // The class of the pooled connections of r2dbc-pool, which is package-private.
+  private val PooledConnectionClassName = "io.r2dbc.pool.PooledConnection"
+
+  // guards against pooled connections that unwrap in a cycle
+  private val MaxPoolDepth = 10
+
+  // Closing a pooled connection only returns it to its pool, so the connection of the plugin's pool is unwrapped, and
+  // then any pooled connections of a `r2dbc:pool:` url, down to the connection that closing actually closes: the
+  // connection of the driver, or of r2dbc-proxy for a `r2dbc:proxy:` url, so that the listeners of the proxy see it.
+  private def connectionToClose(connection: Connection): Connection = {
+    @tailrec def unwrapPooled(connection: Connection, depth: Int): Connection =
+      connection match {
+        case pooled: Wrapped[Connection] @unchecked
+            if depth < MaxPoolDepth && pooled.getClass.getName == PooledConnectionClassName =>
+          pooled.unwrap() match {
+            case null                                 => connection
+            case unwrapped if unwrapped eq connection => connection
+            case unwrapped                            => unwrapPooled(unwrapped, depth + 1)
+          }
+        case _ => connection
+      }
+
+    connection match {
+      // the connection of the plugin's pool, or the connection adapter that unwraps it
+      case wrapped: Wrapped[Connection] @unchecked =>
+        wrapped.unwrap() match {
+          case null      => connection
+          case unwrapped => unwrapPooled(unwrapped, 0)
+        }
+      case _ => connection
     }
   }
 

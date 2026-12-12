@@ -94,7 +94,8 @@ docker exec -i yb-tserver-n1 /home/yugabyte/bin/ysqlsh -h yb-tserver-n1 -t < ddl
 ### MySQL
 
 The plugin sets the `connectionTimeZone` option of the MySQL driver to `UTC` and `forceConnectionTimeZoneToSession` to
-`true`, both with the `driver = "mysql"` setting and with a `url` such as `r2dbc:mysql://...`, so that timestamps are
+`true`, both with the `driver = "mysql"` setting and with a `url` such as `r2dbc:mysql://...`, also when the `url`
+wraps the driver, as `r2dbc:pool:mysql://...` or `r2dbc:proxy:mysql://...` do, so that timestamps are
 stored and read correctly whatever the time zone of the server is, including the local hour that is repeated when
 daylight saving time ends. The database session therefore uses the UTC time zone, and SQL that runs on the plugin's
 connections, for example in a `ChangeHandler` of durable state, sees `NOW()` and `TIMESTAMP` values in UTC.
@@ -124,6 +125,9 @@ The MariaDB dialect requires `use-app-timestamp` and `db-timestamp-monotonic-inc
 transaction timestamp like Postgres.
 
 The `mariadb` dialect must be used with the MariaDB driver, and the MariaDB driver with the `mariadb` dialect.
+
+The driver is also recognized in a `url` that wraps it, such as `r2dbc:pool:mariadb://...` or
+`r2dbc:proxy:mariadb://...`.
 
 The driver doesn't support `java.time.Instant`, so the plugin binds and reads timestamps as `LocalDateTime` in UTC, and
 sets the `timezone` option of the driver to UTC so that the database session uses the UTC time zone. The plugin fails to

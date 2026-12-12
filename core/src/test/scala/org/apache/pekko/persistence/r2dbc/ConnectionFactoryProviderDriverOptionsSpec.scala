@@ -79,7 +79,7 @@ object ConnectionFactoryProviderDriverOptionsSpec {
       url = "r2dbc:pool:postgresql://postgres@localhost:5432/postgres-pool-url"
       statement-cache-size = 100
     }
-    # r2dbc-proxy, which wraps the PostgreSQL driver and isn't on the classpath
+    # r2dbc-proxy, which wraps the PostgreSQL driver
     postgres-proxy-url = $${capturing} {
       url = "r2dbc:proxy:postgresql://postgres@localhost:5432/postgres-proxy-url"
       statement-cache-size = 100
