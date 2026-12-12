@@ -449,6 +449,7 @@ class R2dbcExecutor(
   // Closing a pooled connection only returns it to its pool, so the connection of the plugin's pool is unwrapped, and
   // then any pooled connections of a `r2dbc:pool:` url, down to the connection that closing actually closes: the
   // connection of the driver, or of r2dbc-proxy for a `r2dbc:proxy:` url, so that the listeners of the proxy see it.
+  // This relies on no r2dbc-pool being wrapped by r2dbc-proxy, which ConnectionFactoryProvider rejects.
   private def connectionToClose(connection: Connection): Connection = {
     @tailrec def unwrapPooled(connection: Connection, depth: Int): Connection =
       connection match {

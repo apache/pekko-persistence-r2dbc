@@ -18,7 +18,6 @@
 package org.apache.pekko.persistence.r2dbc.internal
 
 import java.time.{ Duration => JDuration }
-import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.function.Consumer
 import java.util.function.BiFunction
@@ -195,6 +194,18 @@ object R2dbcExecutorConnectionReleaseSpec {
     override def validate(depth: ValidationDepth): Publisher[java.lang.Boolean] = notImplemented()
   }
 
+  // creates the given connection, and then new ones
+  final class FirstThenNewConnectionFactory(first: Connection) extends ConnectionFactory {
+    private val created = new AtomicInteger
+
+    override def create(): Publisher[? <: Connection] =
+      Mono.fromSupplier(() => if (created.getAndIncrement() == 0) first else new FakeConnection)
+
+    override def getMetadata: ConnectionFactoryMetadata = new ConnectionFactoryMetadata {
+      override def getName: String = "fake"
+    }
+  }
+
   final class FakeConnectionFactory(connection: Connection) extends ConnectionFactory {
     override def create(): Publisher[? <: Connection] = Mono.just(connection)
 
@@ -218,8 +229,55 @@ class R2dbcExecutorConnectionReleaseSpec extends ScalaTestWithActorTestKit with 
     new R2dbcExecutor(new FakeConnectionFactory(connection), log, logDbCallsExceeding = -1.millis,
       closeCallsExceeding = None)
 
-  private def pool(connectionFactory: ConnectionFactory): ConnectionPool =
-    new ConnectionPool(ConnectionPoolConfiguration.builder(connectionFactory).initialSize(0).maxSize(1).build())
+  private def pool(connectionFactory: ConnectionFactory, maxSize: Int = 1): ConnectionPool =
+    new ConnectionPool(
+      ConnectionPoolConfiguration.builder(connectionFactory).initialSize(0).maxSize(maxSize).build())
+
+  private final class WrappedFactory(val factory: ConnectionFactory, val pools: List[ConnectionPool],
+      val proxies: Int, closedThroughProxy: AtomicInteger) {
+    def proxiesThatSawClose: Int = closedThroughProxy.get
+  }
+
+  // the factories of the wrapping drivers of a url around the driver connection, from the outermost
+  private def wrap(wrapping: List[String], driverConnection: Connection): WrappedFactory = {
+    val closedThroughProxy = new AtomicInteger
+    val (factory, pools, proxies) =
+      wrapping.reverse.foldLeft((new FirstThenNewConnectionFactory(driverConnection): ConnectionFactory,
+        List.empty[ConnectionPool], 0)) {
+        case ((inner, pools, proxies), "pool") =>
+          // room for another connection, so that it is handed out if the hung one isn't returned
+          val urlPool = pool(inner, maxSize = 2)
+          (urlPool, urlPool :: pools, proxies)
+        case ((inner, pools, proxies), "proxy") =>
+          val proxy = ProxyConnectionFactory
+            .builder(inner)
+            .onAfterMethod(new Consumer[MethodExecutionInfo] {
+              override def accept(info: MethodExecutionInfo): Unit =
+                if (info.getMethod.getName == "close") closedThroughProxy.incrementAndGet()
+            })
+            .build()
+          (proxy, pools, proxies + 1)
+        case (_, other) => throw new IllegalArgumentException(other)
+      }
+    new WrappedFactory(factory, pools, proxies, closedThroughProxy)
+  }
+
+  // the connection that a pool hands out, if it has one to hand out within a short time
+  private def handedOut(connectionPool: ConnectionPool): Option[Connection] =
+    Option(
+      Mono
+        .from(connectionPool.create())
+        .map[Connection](connection => connection)
+        .timeout(JDuration.ofMillis(300))
+        .onErrorResume(_ => Mono.empty[Connection]())
+        .block(JDuration.ofSeconds(5)))
+
+  private def unwrapAll(connection: Connection): Connection =
+    connection match {
+      case wrapped: Wrapped[Connection] @unchecked if (wrapped.unwrap() ne null) && (wrapped.unwrap() ne connection) =>
+        unwrapAll(wrapped.unwrap())
+      case _ => connection
+    }
 
   private def hangUntilClosedAfterTimeout(connectionFactory: ConnectionFactory): Unit =
     new R2dbcExecutor(connectionFactory, log, logDbCallsExceeding = -1.millis, closeCallsExceeding = Some(100.millis))
@@ -296,45 +354,51 @@ class R2dbcExecutorConnectionReleaseSpec extends ScalaTestWithActorTestKit with 
       }
     }
 
-    "close the driver connection after timeout through a nested pool, as for a r2dbc:pool: url" in {
-      val driverConnection = new FakeConnection(beginTransactionNever = true)
-      // the plugin's pool around the pool of the url
-      val innerPool = pool(new FakeConnectionFactory(driverConnection))
-      val outerPool = pool(innerPool)
-      try {
-        hangUntilClosedAfterTimeout(outerPool)
-        eventually {
-          driverConnection.closeCount should be >= 1
-        }
-      } finally {
-        outerPool.dispose()
-        innerPool.dispose()
-      }
-    }
-
-    Seq("r2dbc:proxy:" -> false, "r2dbc:pool:proxy:" -> true).foreach { case (url, nestedPool) =>
-      s"close the connection through the proxy after timeout, as for a $url url" in {
-        val driverConnection = new FakeConnection(beginTransactionNever = true)
-        val closedThroughProxy = new ConcurrentLinkedQueue[String]
-        val proxy = ProxyConnectionFactory
-          .builder(new FakeConnectionFactory(driverConnection))
-          .onAfterMethod(new Consumer[MethodExecutionInfo] {
-            override def accept(info: MethodExecutionInfo): Unit =
-              if (info.getMethod.getName == "close") closedThroughProxy.add(info.getMethod.getName)
-          })
-          .build()
-        val innerPool = if (nestedPool) Some(pool(proxy)) else None
-        val outerPool = pool(innerPool.getOrElse(proxy))
-        try {
-          hangUntilClosedAfterTimeout(outerPool)
-          eventually {
-            driverConnection.closeCount should be >= 1
-            closedThroughProxy.asScala.toList should not be empty
+    // The orders of wrapping drivers that ConnectionFactoryProvider accepts, from the outermost, as in
+    // `r2dbc:pool:proxy:<driver>://`. Each is wrapped in the plugin's own pool.
+    Seq(Nil, List("pool"), List("proxy"), List("pool", "proxy"), List("pool", "pool"), List("proxy", "proxy"))
+      .foreach { wrapping =>
+        val url = ("r2dbc" :: wrapping).mkString("", ":", ":<driver>://")
+        s"close the driver connection after timeout and not reuse it, as for a $url url" in {
+          val driverConnection = new FakeConnection(beginTransactionNever = true)
+          val wrapped = wrap(wrapping, driverConnection)
+          val pluginPool = pool(wrapped.factory)
+          try {
+            hangUntilClosedAfterTimeout(pluginPool)
+            eventually {
+              driverConnection.closeCount should be >= 1
+              wrapped.proxiesThatSawClose shouldBe wrapped.proxies
+            }
+            // each pool of the url hands out another connection, from the innermost, as an outer pool takes the
+            // connection from the inner one
+            wrapped.pools.reverse.foreach { urlPool =>
+              val connection = handedOut(urlPool)
+              connection.map(unwrapAll) should not be empty
+              unwrapAll(connection.get) should not be theSameInstanceAs(driverConnection)
+              Mono.from(connection.get.close()).block(JDuration.ofSeconds(5))
+            }
+          } finally {
+            pluginPool.dispose()
+            wrapped.pools.foreach(_.dispose())
           }
-        } finally {
-          outerPool.dispose()
-          innerPool.foreach(_.dispose())
         }
+      }
+
+    "reuse the connection closed after timeout if r2dbc-proxy wraps r2dbc-pool, which is why that order is rejected" in {
+      val driverConnection = new FakeConnection(beginTransactionNever = true)
+      val wrapped = wrap(List("proxy", "pool"), driverConnection)
+      val pluginPool = pool(wrapped.factory)
+      try {
+        hangUntilClosedAfterTimeout(pluginPool)
+        // closing the proxy's connection returns the driver connection to the inner pool, which hands it out again
+        eventually {
+          wrapped.proxiesThatSawClose shouldBe wrapped.proxies
+          handedOut(wrapped.pools.head).map(unwrapAll) shouldBe Some(driverConnection)
+        }
+        driverConnection.closeCount shouldBe 0
+      } finally {
+        pluginPool.dispose()
+        wrapped.pools.foreach(_.dispose())
       }
     }
 

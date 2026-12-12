@@ -108,15 +108,36 @@ object ConnectionFactoryProvider extends ExtensionId[ConnectionFactoryProvider] 
 
   // The database driver, set with the `driver` setting or in the `url`, behind any wrapping drivers, for example
   // `postgresql` for a `r2dbc:pool:proxy:postgresql://` url.
-  private[r2dbc] def driverName(options: ConnectionFactoryOptions): Option[String] = {
+  private[r2dbc] def driverName(options: ConnectionFactoryOptions): Option[String] =
+    drivers(options).lastOption
+
+  // The wrapping drivers and then the database driver, from the outermost, for example `pool`, `proxy`, `postgresql`
+  // for a `r2dbc:pool:proxy:postgresql://` url.
+  private[r2dbc] def drivers(options: ConnectionFactoryOptions): List[String] = {
     def lowerCase(option: R2dbcOption[?]) = Option(options.getValue(option)).map(_.toString.toLowerCase(Locale.ROOT))
-    @tailrec def unwrap(driver: String, protocol: String): String =
+    @tailrec def unwrap(driver: String, protocol: String, outer: List[String]): List[String] =
       if (WrappingDrivers(driver) && protocol.nonEmpty) {
         val (next, rest) = protocol.span(_ != ':')
-        unwrap(next, rest.drop(1))
-      } else driver
-    lowerCase(ConnectionFactoryOptions.DRIVER).map(unwrap(_,
-      lowerCase(ConnectionFactoryOptions.PROTOCOL).getOrElse("")))
+        unwrap(next, rest.drop(1), driver :: outer)
+      } else (driver :: outer).reverse
+    lowerCase(ConnectionFactoryOptions.DRIVER) match {
+      case Some(driver) => unwrap(driver, lowerCase(ConnectionFactoryOptions.PROTOCOL).getOrElse(""), Nil)
+      case None         => Nil
+    }
+  }
+
+  // A connection that is closed after `close-calls-exceeding` must not be reused. `R2dbcExecutor` closes it by
+  // unwrapping the pooled connections of r2dbc-pool down to the connection of r2dbc-proxy or of the driver, which only
+  // works if no r2dbc-pool is wrapped by r2dbc-proxy: closing the proxy's connection would return the connection to the
+  // inner pool, which could hand it out again.
+  private[r2dbc] def requireSupportedWrapping(options: ConnectionFactoryOptions): ConnectionFactoryOptions = {
+    val all = drivers(options)
+    if (all.dropWhile(_ != "proxy").contains("pool"))
+      throw new IllegalArgumentException(
+        s"r2dbc-pool can't be wrapped by r2dbc-proxy, as in [r2dbc:${all.mkString(":")}://]: a connection that is closed " +
+        "after `close-calls-exceeding` would be returned to the inner pool and could be reused. Wrap the proxy in the " +
+        "pool instead, e.g. [r2dbc:pool:proxy:<driver>://].")
+    options
   }
 
   /**
@@ -274,7 +295,8 @@ class ConnectionFactoryProvider(system: ActorSystem[?]) extends Extension {
         builder.option(forceConnectionTimeZoneToSession, java.lang.Boolean.TRUE)
     }
 
-    val options = customizer(builder, config).build()
+    // the customizer can change the driver and the protocol too
+    val options = ConnectionFactoryProvider.requireSupportedWrapping(customizer(builder, config).build())
     if (mySQL)
       warnIfSessionTimeZoneDiffers(options)
     if (MariaDBConnections.isMariaDB(options))

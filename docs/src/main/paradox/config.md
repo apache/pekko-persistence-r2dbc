@@ -36,6 +36,14 @@ For H2 the connection is configured in the `h2` section of the connection factor
 @ref:[H2](getting-started.md#h2). For MySQL and MariaDB, see @ref:[MySQL](getting-started.md#mysql) and
 @ref:[MariaDB](getting-started.md#mariadb). For Oracle, see @ref:[Oracle](getting-started.md#oracle).
 
+The `url` can wrap the driver in [r2dbc-pool](https://github.com/r2dbc/r2dbc-pool) and
+[r2dbc-proxy](https://github.com/r2dbc/r2dbc-proxy), such as `r2dbc:pool:postgresql://...`,
+`r2dbc:proxy:postgresql://...` or `r2dbc:pool:proxy:postgresql://...`. The plugin's own pool wraps the connection
+factory of the `url` in any case. A connection that is closed after `close-calls-exceeding` is closed through any
+pools of the `url`, so that they don't reuse it, and through r2dbc-proxy, so that its listeners see it. That isn't
+possible when r2dbc-proxy wraps r2dbc-pool, as closing the proxy's connection returns the connection to that pool, so
+a `url` such as `r2dbc:proxy:pool:postgresql://...` is rejected: use `r2dbc:pool:proxy:postgresql://...` instead.
+
 ## Reference configuration 
 
 The following configuration can be overridden in your `application.conf`:
