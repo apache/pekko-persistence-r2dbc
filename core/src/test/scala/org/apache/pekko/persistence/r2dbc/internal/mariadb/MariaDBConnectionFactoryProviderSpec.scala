@@ -57,6 +57,15 @@ object MariaDBConnectionFactoryProviderSpec {
     mariadb-url = $${mariadb-base} {
       url = "r2dbc:mariadb://localhost:3306/db?timezone=SYSTEM"
     }
+    mariadb-proxy-url = $${mariadb-base} {
+      url = "r2dbc:proxy:mariadb://root@localhost:3306/db"
+    }
+    mariadb-proxy-url-timezone = $${mariadb-base} {
+      url = "r2dbc:proxy:mariadb://root@localhost:3306/db?timezone=SYSTEM"
+    }
+    mariadb-pool-url = $${mariadb-base} {
+      url = "r2dbc:pool:mariadb://root@localhost:3306/db"
+    }
     """)
     .withFallback(ConfigFactory.load())
     .resolve()
@@ -91,6 +100,25 @@ class MariaDBConnectionFactoryProviderSpec
       intercept[IllegalArgumentException] {
         ConnectionFactoryProvider(system).connectionFactoryFor("mariadb-url")
       }.getMessage should include("must be UTC, but is [SYSTEM]")
+    }
+
+    "use the connection adapter with a r2dbc:proxy: url" in {
+      val connectionFactory = ConnectionFactoryProvider(system).connectionFactoryFor("mariadb-proxy-url")
+      // without the adapter the provider would return the pool itself
+      connectionFactory should not be a[ConnectionPool]
+      connectionFactory.asInstanceOf[Wrapped[ConnectionFactory]].unwrap() shouldBe a[ConnectionPool]
+    }
+
+    "require the UTC session time zone with a r2dbc:proxy: url" in {
+      intercept[IllegalArgumentException] {
+        ConnectionFactoryProvider(system).connectionFactoryFor("mariadb-proxy-url-timezone")
+      }.getMessage should include("must be UTC, but is [SYSTEM]")
+    }
+
+    "use the connection adapter with a r2dbc:pool: url" in {
+      val connectionFactory = ConnectionFactoryProvider(system).connectionFactoryFor("mariadb-pool-url")
+      connectionFactory should not be a[ConnectionPool]
+      connectionFactory.asInstanceOf[Wrapped[ConnectionFactory]].unwrap() shouldBe a[ConnectionPool]
     }
   }
 }

@@ -85,9 +85,7 @@ class ConnectionFactoryProviderPostgresOptionsSpec
     Seq("postgres-proxy-url" -> "r2dbc-proxy", "postgres-pool-proxy-url" -> "r2dbc-pool and r2dbc-proxy").foreach {
       case (path, wrappers) =>
         s"set the PostgreSQL driver's options when it is wrapped by $wrappers" in {
-          // r2dbc-proxy isn't on the classpath, so creating the connection factory fails after the customizer
-          Try(ConnectionFactoryProvider(system).connectionFactoryFor(path))
-          shouldHavePostgresOptions(options.get(path))
+          shouldHavePostgresOptions(optionsOf(path))
         }
     }
 

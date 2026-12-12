@@ -45,6 +45,16 @@ object ConnectionFactoryProviderDriverOptionsSpec {
     }
   }
 
+  // wraps the driver of the configuration in r2dbc-proxy around r2dbc-pool
+  class ProxyOverPoolCustomizer(system: ActorSystem[?]) extends ConnectionFactoryOptionsCustomizer {
+    override def apply(builder: ConnectionFactoryOptions.Builder, config: Config): ConnectionFactoryOptions.Builder = {
+      val driver = builder.build().getRequiredValue(ConnectionFactoryOptions.DRIVER)
+      builder
+        .option(ConnectionFactoryOptions.DRIVER, "proxy")
+        .option(ConnectionFactoryOptions.PROTOCOL, s"pool:$driver")
+    }
+  }
+
   // no database is needed, the connection factories are created but no connections are made
   val config: Config = ConfigFactory
     .parseString(s"""
@@ -79,7 +89,7 @@ object ConnectionFactoryProviderDriverOptionsSpec {
       url = "r2dbc:pool:postgresql://postgres@localhost:5432/postgres-pool-url"
       statement-cache-size = 100
     }
-    # r2dbc-proxy, which wraps the PostgreSQL driver and isn't on the classpath
+    # r2dbc-proxy, which wraps the PostgreSQL driver
     postgres-proxy-url = $${capturing} {
       url = "r2dbc:proxy:postgresql://postgres@localhost:5432/postgres-proxy-url"
       statement-cache-size = 100
@@ -96,6 +106,23 @@ object ConnectionFactoryProviderDriverOptionsSpec {
     # the driver comes from the url, the driver setting stays postgres
     mysql-options-url = $${capturing} {
       url = "r2dbc:mysql://root@localhost:3306/mysql-options-url"
+    }
+    # r2dbc-proxy around r2dbc-pool, which is rejected
+    postgres-proxy-pool-url = $${capturing} {
+      url = "r2dbc:proxy:pool:postgresql://postgres:secret@localhost:5432/postgres-proxy-pool-url"
+    }
+    mysql-proxy-pool-url = $${capturing} {
+      url = "r2dbc:proxy:pool:mysql://root:secret@localhost:3306/mysql-proxy-pool-url"
+    }
+    mariadb-pool-proxy-pool-url = $${capturing} {
+      url = "r2dbc:pool:proxy:pool:mariadb://root:secret@localhost:3306/mariadb-pool-proxy-pool-url"
+    }
+    proxy-over-pool-customizer = $${pekko.persistence.r2dbc.connection-factory} {
+      initial-size = 0
+      driver = "mysql"
+      port = 3306
+      database = "proxy-over-pool-customizer"
+      connection-factory-options-customizer = "${classOf[ProxyOverPoolCustomizer].getName}"
     }
     mariadb-options = $${capturing} {
       driver = "mariadb"
@@ -122,6 +149,59 @@ class ConnectionFactoryProviderDriverOptionsSpec
   import ConnectionFactoryProviderDriverOptionsSpec._
 
   "ConnectionFactoryProvider" should {
+    "recognize the database driver behind wrapping urls without case sensitivity" in {
+      Seq(
+        "r2dbc:pool:mysql://localhost:3306/db" -> "mysql",
+        "r2dbc:proxy:mysql://localhost:3306/db" -> "mysql",
+        "r2dbc:pool:proxy:mysql://localhost:3306/db" -> "mysql",
+        "r2dbc:pool:proxy:MySQL://localhost:3306/db" -> "mysql",
+        "r2dbc:pool:proxy:mariadb://localhost:3306/db" -> "mariadb").foreach { case (url, expected) =>
+        ConnectionFactoryProvider.driverName(ConnectionFactoryOptions.parse(url)) shouldBe Some(expected)
+      }
+    }
+
+    "list the wrapping drivers and the database driver from the outermost" in {
+      Seq(
+        "r2dbc:mysql://localhost:3306/db" -> List("mysql"),
+        "r2dbc:pool:mysql://localhost:3306/db" -> List("pool", "mysql"),
+        "r2dbc:pool:proxy:MySQL://localhost:3306/db" -> List("pool", "proxy", "mysql"),
+        "r2dbc:proxy:pool:postgresql://localhost:5432/db" -> List("proxy", "pool", "postgresql")).foreach {
+        case (url, expected) =>
+          ConnectionFactoryProvider.drivers(ConnectionFactoryOptions.parse(url)) shouldBe expected
+      }
+    }
+
+    "accept the wrapping drivers in any order in which r2dbc-proxy doesn't wrap r2dbc-pool" in {
+      // checked without creating the connection factories, which would need the driver on the classpath; that the
+      // factories are created is shown by ConnectionFactoryProviderPostgresOptionsSpec
+      Seq(
+        "r2dbc:mysql://localhost:3306/db",
+        "r2dbc:pool:mysql://localhost:3306/db",
+        "r2dbc:proxy:mysql://localhost:3306/db",
+        "r2dbc:pool:proxy:mysql://localhost:3306/db",
+        "r2dbc:pool:pool:mysql://localhost:3306/db",
+        "r2dbc:proxy:proxy:mysql://localhost:3306/db",
+        "r2dbc:pool:pool:proxy:mysql://localhost:3306/db").foreach { url =>
+        val parsed = ConnectionFactoryOptions.parse(url)
+        withClue(s"$url:") { ConnectionFactoryProvider.requireSupportedWrapping(parsed) shouldBe parsed }
+      }
+    }
+
+    Seq(
+      "postgres-proxy-pool-url" -> "r2dbc:proxy:pool:postgresql://",
+      "mysql-proxy-pool-url" -> "r2dbc:proxy:pool:mysql://",
+      "mariadb-pool-proxy-pool-url" -> "r2dbc:pool:proxy:pool:mariadb://",
+      "proxy-over-pool-customizer" -> "r2dbc:proxy:pool:mysql://").foreach { case (path, wrapping) =>
+      s"reject r2dbc-pool wrapped by r2dbc-proxy, as in $path" in {
+        val exc = intercept[IllegalArgumentException] {
+          ConnectionFactoryProvider(system).connectionFactoryFor(path)
+        }
+        exc.getMessage should include(s"[$wrapping]")
+        exc.getMessage should include("r2dbc:pool:proxy:")
+        (exc.getMessage should not).include("secret")
+      }
+    }
+
     Seq(
       "mysql-options" -> "the MySQL driver from the driver setting",
       "mysql-options-url" -> "the MySQL driver from the url",
