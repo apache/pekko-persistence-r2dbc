@@ -171,12 +171,19 @@ class ConnectionFactoryProviderDriverOptionsSpec
       }
     }
 
-    Seq(
-      "postgres-pool-url" -> "r2dbc:pool:",
-      "postgres-proxy-url" -> "r2dbc:proxy:",
-      "postgres-pool-proxy-url" -> "r2dbc:pool:proxy:").foreach { case (path, wrapping) =>
-      s"accept $wrapping urls" in {
-        ConnectionFactoryProvider(system).connectionFactoryFor(path) should not be null
+    "accept the wrapping drivers in any order in which r2dbc-proxy doesn't wrap r2dbc-pool" in {
+      // checked without creating the connection factories, which would need the driver on the classpath; that the
+      // factories are created is shown by ConnectionFactoryProviderPostgresOptionsSpec
+      Seq(
+        "r2dbc:mysql://localhost:3306/db",
+        "r2dbc:pool:mysql://localhost:3306/db",
+        "r2dbc:proxy:mysql://localhost:3306/db",
+        "r2dbc:pool:proxy:mysql://localhost:3306/db",
+        "r2dbc:pool:pool:mysql://localhost:3306/db",
+        "r2dbc:proxy:proxy:mysql://localhost:3306/db",
+        "r2dbc:pool:pool:proxy:mysql://localhost:3306/db").foreach { url =>
+        val parsed = ConnectionFactoryOptions.parse(url)
+        withClue(s"$url:") { ConnectionFactoryProvider.requireSupportedWrapping(parsed) shouldBe parsed }
       }
     }
 
