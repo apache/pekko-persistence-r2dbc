@@ -122,6 +122,17 @@ class ConnectionFactoryProviderDriverOptionsSpec
   import ConnectionFactoryProviderDriverOptionsSpec._
 
   "ConnectionFactoryProvider" should {
+    "recognize the database driver behind wrapping urls without case sensitivity" in {
+      Seq(
+        "r2dbc:pool:mysql://localhost:3306/db" -> "mysql",
+        "r2dbc:proxy:mysql://localhost:3306/db" -> "mysql",
+        "r2dbc:pool:proxy:mysql://localhost:3306/db" -> "mysql",
+        "r2dbc:pool:proxy:MySQL://localhost:3306/db" -> "mysql",
+        "r2dbc:pool:proxy:mariadb://localhost:3306/db" -> "mariadb").foreach { case (url, expected) =>
+        ConnectionFactoryProvider.driverName(ConnectionFactoryOptions.parse(url)) shouldBe Some(expected)
+      }
+    }
+
     Seq(
       "mysql-options" -> "the MySQL driver from the driver setting",
       "mysql-options-url" -> "the MySQL driver from the url",

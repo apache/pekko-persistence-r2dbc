@@ -28,6 +28,7 @@ import io.r2dbc.spi.Option
 
 import org.apache.pekko
 import pekko.annotation.InternalApi
+import pekko.persistence.r2dbc.ConnectionFactoryProvider
 import pekko.persistence.r2dbc.ConnectionFactorySettings
 import pekko.persistence.r2dbc.Dialect
 import pekko.persistence.r2dbc.internal.ConnectionAdapter
@@ -58,8 +59,7 @@ private[r2dbc] object MariaDBConnections extends ConnectionAdapter.InstantAsUtcL
   val ClientSslPasswordOption: Option[String] = Option.valueOf("clientSslPassword")
 
   def isMariaDB(options: ConnectionFactoryOptions): Boolean =
-    scala.Option(options.getValue(ConnectionFactoryOptions.DRIVER)).exists(
-      _.toString.toLowerCase(Locale.ROOT) == Driver)
+    ConnectionFactoryProvider.driverName(options).contains(Driver)
 
   /**
    * Sets the UTC session time zone, unless the connection options already define it. Fails if they define another

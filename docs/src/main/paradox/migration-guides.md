@@ -26,6 +26,10 @@ timestamps with the time zone of the server. Since 2.0.0 it sets `connectionTime
 `forceConnectionTimeZoneToSession` to `true`, so that the database session uses UTC, see
 @ref:[MySQL](getting-started.md#mysql).
 
+This also applies to MySQL URLs wrapped with `r2dbc:pool:` or `r2dbc:proxy:`. If you use one of these URLs, the change
+to UTC takes effect when upgrading to a version that supports wrapped URLs. Check the guidance below for timestamps
+written by earlier versions and correct any shifted rows if necessary.
+
 SQL that runs on the plugin's connections, for example in a `ChangeHandler` of durable state, now sees `NOW()`,
 `CURRENT_TIMESTAMP` and `TIMESTAMP` values in UTC instead of in the time zone of the server.
 

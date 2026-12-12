@@ -108,7 +108,7 @@ object ConnectionFactoryProvider extends ExtensionId[ConnectionFactoryProvider] 
 
   // The database driver, set with the `driver` setting or in the `url`, behind any wrapping drivers, for example
   // `postgresql` for a `r2dbc:pool:proxy:postgresql://` url.
-  private def driverName(options: ConnectionFactoryOptions): Option[String] = {
+  private[r2dbc] def driverName(options: ConnectionFactoryOptions): Option[String] = {
     def lowerCase(option: R2dbcOption[?]) = Option(options.getValue(option)).map(_.toString.toLowerCase(Locale.ROOT))
     @tailrec def unwrap(driver: String, protocol: String): String =
       if (WrappingDrivers(driver) && protocol.nonEmpty) {
@@ -227,7 +227,7 @@ class ConnectionFactoryProvider(system: ActorSystem[?]) extends Extension {
     val driverOptions = builder.build()
     val mariaDB = MariaDBConnections.isMariaDB(driverOptions)
     // the driver can be set with the `driver` setting or in the `url`
-    val mySQL = Option(driverOptions.getValue(ConnectionFactoryOptions.DRIVER)).exists(_.toString == "mysql")
+    val mySQL = ConnectionFactoryProvider.driverName(driverOptions).contains("mysql")
 
     if (ConnectionFactoryProvider.driverName(driverOptions).exists(ConnectionFactoryProvider.PostgresDrivers))
       builder
