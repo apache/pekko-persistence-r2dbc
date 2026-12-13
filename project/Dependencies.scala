@@ -68,7 +68,7 @@ object Dependencies {
     val pekkoTestkit = "org.apache.pekko" %% "pekko-testkit" % PekkoVersion % Test
 
     val postgresql = "org.postgresql" % "postgresql" % "42.7.15" % Test
-    val r2dbcProxy = "io.r2dbc" % "r2dbc-proxy" % "1.1.6.RELEASE" % Test // ApacheV2
+    val r2dbcProxy = "io.r2dbc" % "r2dbc-proxy" % "1.1.8.RELEASE" % Test // ApacheV2
 
     val logback = "ch.qos.logback" % "logback-classic" % "1.6.8" % Test
     val scalaTest = "org.scalatest" %% "scalatest" % "3.2.20" % Test
