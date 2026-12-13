@@ -275,7 +275,7 @@ class PinnedSnapshotInstallSpec extends ScalaTestWithActorTestKit(TestConfig.con
         Proxy.newProxyInstance(classOf[Connection].getClassLoader, Array(classOf[Connection]),
           (_, method, args) => {
             def call(): AnyRef =
-              try method.invoke(c, Option(args).getOrElse(Array.empty[AnyRef]) *)
+              try method.invoke(c, Option(args).getOrElse(Array.empty[AnyRef]): _*)
               catch { case ex: InvocationTargetException => throw ex.getCause }
             method.getName match {
               case "createStatement" if args(0).toString.contains("pinned_snapshot_ack") =>
