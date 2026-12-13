@@ -79,6 +79,12 @@ the associated effects roll back. A callback must finish all work on the supplie
 completing its `Future`. Never retain a JDBC/R2DBC statement or the handle, or start untracked work.
 Revoking a handle does not cancel arbitrary raw work scheduled by application code.
 
+A standalone step blocks new executions through the handle on cancellation or step timeout. It does
+not wait for an idle application callback, but it waits for admitted SQL (including the acknowledgement)
+before returning a failure to the executor for rollback. This is not a hard bound on cleanup. The
+executor's independent `close-calls-exceeding` timer starts before the transaction and may force-close
+the connection first. Operations started directly on raw statements are outside this guarantee.
+
 ## Isolate copied data
 
 A standalone owner identifies an application scope, not a database principal. Scope each deployment to one

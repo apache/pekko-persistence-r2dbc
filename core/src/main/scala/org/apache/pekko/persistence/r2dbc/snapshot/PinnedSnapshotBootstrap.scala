@@ -21,7 +21,6 @@ import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.CancellationException
 import java.util.concurrent.TimeoutException
-import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.concurrent.ExecutionContext
 import scala.concurrent.Future
@@ -91,27 +90,55 @@ private[pekko] object PinnedSnapshotBootstrap {
   // The contract requires writes through this handle; it cannot roll back side effects done elsewhere.
   final class SnapshotTransaction private[snapshot] (connection: Connection)(
       implicit system: ActorSystem[?], ec: ExecutionContext) {
-    private val active = new AtomicBoolean(true)
+    private var active = true
+    private var running = 0
+    private lazy val drained = Promise[Done]()
 
-    private[snapshot] def invalidate(): Unit = active.set(false)
+    private[snapshot] def invalidate(): Unit = synchronized { active = false }
 
-    private[snapshot] def verifyActive(): Unit =
-      if (!active.get()) throw new CancellationException("Standalone snapshot transaction is no longer active")
+    private[snapshot] def verifyActive(): Unit = synchronized {
+      if (!active) throw new CancellationException("Standalone snapshot transaction is no longer active")
+    }
+
+    // Admission and cancellation must agree on which SQL operations own this connection. Do not start rollback
+    // until admitted operations (including the ACK) settle, or an ACK could run after the rollback.
+    private[snapshot] def run[A](operation: => Future[A]): Future[A] = {
+      synchronized {
+        verifyActive()
+        running += 1
+      }
+      try operation.andThen { case _ => release() }(ExecutionContext.parasitic)
+      catch {
+        case NonFatal(cause) =>
+          release()
+          throw cause
+      }
+    }
+
+    private def release(): Unit = {
+      val signal = synchronized {
+        running -= 1
+        !active && running == 0
+      }
+      if (signal) drained.trySuccess(Done)
+    }
+
+    private[snapshot] def whenIdle(): Future[Done] = synchronized {
+      active = false
+      if (running == 0) Future.successful(Done)
+      else drained.future
+    }
 
     def statement(sql: String): Statement = {
       verifyActive()
       connection.createStatement(sql)
     }
 
-    def update(statement: Statement): Future[Long] = {
-      verifyActive()
-      R2dbcExecutor.updateOneInTx(statement)
-    }
+    def update(statement: Statement): Future[Long] =
+      run(R2dbcExecutor.updateOneInTx(statement))
 
-    def selectOne[A](statement: Statement)(decode: Row => A): Future[Option[A]] = {
-      verifyActive()
-      R2dbcExecutor.selectOneInTx(statement, decode)
-    }
+    def selectOne[A](statement: Statement)(decode: Row => A): Future[Option[A]] =
+      run(R2dbcExecutor.selectOneInTx(statement, decode))
   }
 
   sealed trait SnapshotDisposition
@@ -344,8 +371,11 @@ private[pekko] final class PinnedSnapshotBootstrap private[r2dbc] (
           () =>
             interrupt(new TimeoutException(s"Standalone snapshot step exceeded $stepTimeout")))
         // Lock the generation through app writes and ACK. Two materializations cannot apply the same ordinal.
-        val body = R2dbcExecutor
-          .selectOneInTx(selectGeneration(conn, scope.generation, lock = true), decodeState(scope.generation, _))
+        val locked =
+          try tx.run(R2dbcExecutor.selectOneInTx(selectGeneration(conn, scope.generation, lock = true),
+              decodeState(scope.generation, _)))
+          catch { case NonFatal(cause) => Future.failed(cause) }
+        val body = locked
           .flatMap { result =>
             tx.verifyActive()
             val s = verifyKnown(scope.generation, result)
@@ -360,19 +390,19 @@ private[pekko] final class PinnedSnapshotBootstrap private[r2dbc] (
                   tx.verifyActive()
                   applySnapshot(tx, row).flatMap {
                     case ApplySnapshotEffect | SkipSnapshotEffect =>
-                      tx.verifyActive()
-                      acknowledge(conn, scope.generation, row.persistenceId, row.seqNr, Some(scope.owner)).map(_ =>
-                        true)
+                      tx.run(acknowledge(conn, scope.generation, row.persistenceId, row.seqNr, Some(scope.owner)))
+                        .map(_ => true)
                   }
                 case None =>
                   Future.failed(new IllegalStateException("Missing immutable pinned snapshot row"))
               }
             }
           }
-        Future.firstCompletedOf(Vector(body, failure.future)).andThen { case _ =>
+        Future.firstCompletedOf(Vector(body, failure.future)).transformWith { result =>
           timer.cancel()
           abort.remove(onCancel)
-          tx.invalidate()
+          // Cancellation need not wait for a user callback, but it must wait for already issued SQL.
+          tx.whenIdle().transform(_ => result)(ExecutionContext.parasitic)
         }
       }
     }

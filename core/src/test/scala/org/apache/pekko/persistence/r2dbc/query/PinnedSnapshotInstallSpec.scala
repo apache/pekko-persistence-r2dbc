@@ -31,6 +31,10 @@ import io.r2dbc.spi.R2dbcException
 
 import org.apache.pekko
 import pekko.Done
+import pekko.actor.ExtendedActorSystem
+import pekko.actor.typed.scaladsl.adapter._
+import pekko.persistence.r2dbc.query.scaladsl.R2dbcReadJournal
+import pekko.serialization.{ SerializationExtension, Serializers }
 import pekko.actor.testkit.typed.scaladsl.ScalaTestWithActorTestKit
 import pekko.persistence.query.TimestampOffset
 import pekko.persistence.r2dbc.internal.R2dbcExecutor
@@ -80,6 +84,15 @@ class PinnedSnapshotInstallSpec extends ScalaTestWithActorTestKit(TestConfig.con
       lazy val bootstrap =
         new PinnedSnapshotBootstrap(settings, SnapshotDao.fromConfig(settings.snapshotSettings, conf), pool, None)
       lazy val ordinary = QueryDao.fromConfig(settings, conf)
+      lazy val journal = new R2dbcReadJournal(system.toClassic.asInstanceOf[ExtendedActorSystem],
+        settings.config.withValue("start-from-snapshot.enabled", literal("on"))
+          .withValue("publish-events", literal("off")).withFallback(conf), "pekko.persistence.r2dbc.query")
+      def observed(
+          factory: io.r2dbc.spi.ConnectionFactory => io.r2dbc.spi.ConnectionFactory): PinnedSnapshotBootstrap = {
+        val direct = ExecutionContext.fromExecutor(r => r.run())
+        new PinnedSnapshotBootstrap(settings, SnapshotDao.fromConfig(settings.snapshotSettings, conf), factory(pool),
+          None)(system, direct)
+      }
       def pinned(id: UUID): QueryDao = QueryDao.forPinnedSnapshots(settings, conf, id)
       def sql(
           query: String): Unit = await(executor.withAutoCommitConnection("pinned snapshot test fixture") { connection =>
@@ -106,6 +119,33 @@ class PinnedSnapshotInstallSpec extends ScalaTestWithActorTestKit(TestConfig.con
           VALUES (0,'Widget','Widget|A',1,'2020-03-01',1,1,'','a');
         RESET search_path;""")
     }
+    // A's uncovered second event predates B's snapshot; advancing to the latest snapshot time would skip it.
+    def prepareSnapshots(): Unit = {
+      val serializer = SerializationExtension(system.toClassic).findSerializerFor("one")
+      def bytes(value: String): String =
+        serializer.toBinary(value).iterator.map(b => f"${b & 255}%02x").mkString
+      val ser = serializer.identifier
+      val manifest = Serializers.manifestFor(serializer, "one")
+      owner.sql(s"""
+        UPDATE $schema.snapshot SET ser_id=$ser,ser_manifest='$manifest',snapshot=decode('${bytes("A")}','hex');
+        UPDATE $schema.event_journal SET event_ser_id=$ser,event_ser_manifest='$manifest',
+          event_payload=CASE WHEN seq_nr = 1 THEN decode('${bytes("covered-A")}','hex')
+            ELSE decode('${bytes("tail-A")}','hex') END;
+        INSERT INTO $schema.snapshot(slice,entity_type,persistence_id,seq_nr,db_timestamp,write_timestamp,
+           ser_id,ser_manifest,snapshot)
+          VALUES (0,'Widget','Widget|B',1,'2020-03-02 12:00:00+00',1,$ser,'$manifest',decode('${bytes("B")}','hex'));
+        INSERT INTO $schema.event_journal(slice,entity_type,persistence_id,seq_nr,db_timestamp,
+           event_ser_id,event_ser_manifest,event_payload,writer)
+          VALUES (0,'Widget','Widget|B',2,'2020-03-03',$ser,'$manifest',decode('${bytes("tail-B")}','hex'),'');
+        CREATE TABLE $schema.effects (pid TEXT PRIMARY KEY);
+        GRANT INSERT ON $schema.effects TO $consumer;
+        """)
+    }
+    def effects: Seq[String] =
+      await(owner.executor.select("test committed effects")(
+        _.createStatement(s"SELECT pid FROM $schema.effects ORDER BY pid"),
+        _.get(0, classOf[String])))
+
     def install(): Unit =
       owner.sql(s"SET search_path=$schema,pg_catalog; " + script("optional/pinned_snapshots_postgres.sql") + s"""
         GRANT SELECT ON pinned_snapshot_generation, pinned_snapshot_generation_row TO $consumer;
@@ -136,7 +176,140 @@ class PinnedSnapshotInstallSpec extends ScalaTestWithActorTestKit(TestConfig.con
   private def unavailable(id: UUID)(read: => Any): Unit =
     assert(intercept[IllegalStateException](read).getMessage.contains(id.toString))
 
+  // The fixture keeps its journal for the whole test. This DB check does not prove real retention policy.
+  private val present = new RetainedHistory {
+    override def verify(tx: SnapshotTransaction, scope: StandaloneScope, start: TimestampOffset): Future[Done] =
+      tx.selectOne(tx.statement("SELECT 1"))(_.get(0, classOf[java.lang.Integer])).map { result =>
+        assert(result.contains(1))
+        Done
+      }
+  }
+
   "The optional PostgreSQL pinned snapshot installation" should {
+
+    "restart a pinned stream at its next acknowledged ordinal, not at the last delivery" in withDeployment { d =>
+      d.install()
+      d.prepareSnapshots()
+      val id = UUID.randomUUID()
+      await(d.owner.bootstrap.create(id, "Widget", 0, 0, TimestampOffset.Zero))
+      def from(offset: pekko.persistence.query.Offset) =
+        d.reader.journal.eventsBySlicesStartingFromPinnedSnapshots[String, String](
+          id, "Widget", 0, 0, offset, value => "snapshot-" + value)
+      val first = await(from(TimestampOffset.Zero).runWith(Sink.head))
+      assert(first.event == "snapshot-A")
+      assert(await(d.owner.bootstrap.state(id)).acknowledged == 0L)
+      assert(await(from(first.offset).runWith(Sink.head)).event == "snapshot-A")
+      d.reader.ack(id, "Widget|A", 1L)
+      val second = await(from(first.offset).runWith(Sink.head))
+      assert(second.event == "snapshot-B")
+      d.reader.ack(id, "Widget|B", 1L)
+      val tail = await(from(second.offset).take(2).runWith(Sink.seq))
+      assert(tail.map(e => (e.persistenceId, e.sequenceNr, e.event)) ==
+        Seq(("Widget|A", 2L, "tail-A"), ("Widget|B", 2L, "tail-B")))
+    }
+
+    "restart standalone processing after the last committed effect and admit only the uncovered journal" in
+    withDeployment { d =>
+      import PinnedSnapshotBootstrap.ApplySnapshotEffect
+      d.install()
+      d.prepareSnapshots()
+      val scope = StandaloneScope(UUID.randomUUID(), "reader", "Widget", 0, 0)
+      await(d.owner.bootstrap.createStandalone(scope, TimestampOffset.Zero, Some(present)))
+      val stopped = new IllegalStateException("stop during the second snapshot")
+      def consume(stop: Boolean) =
+        d.reader.journal.eventsAfterStandaloneSnapshotBootstrap[String, String](
+          scope, TimestampOffset.Zero, Some(present), identity) { (tx, env) =>
+          tx.update(tx.statement(s"INSERT INTO ${d.schema}.effects VALUES ($$1)").bind(0, env.event)).map { _ =>
+            if (stop && env.event == "B") throw stopped
+            ApplySnapshotEffect
+          }
+        }.take(2).runWith(Sink.seq)
+      assert(intercept[IllegalStateException](await(consume(true))) eq stopped)
+      assert(await(d.owner.bootstrap.state(scope.generation)).acknowledged == 1L)
+      assert(d.effects == Seq("A"))
+      assert(await(consume(false)).map(e => (e.persistenceId, e.sequenceNr, e.event)) ==
+        Seq(("Widget|A", 2L, "tail-A"), ("Widget|B", 2L, "tail-B")))
+      assert(d.effects == Seq("A", "B"))
+      assert(await(d.owner.bootstrap.state(scope.generation)).acknowledged == 2L)
+    }
+
+    "abort a pending callback without waiting for its future or acknowledging the row" in withDeployment { d =>
+      import PinnedSnapshotBootstrap.{ ApplySnapshotEffect, SnapshotDisposition, StandaloneAbort }
+      import scala.concurrent.Promise
+      d.install()
+      val scope = StandaloneScope(UUID.randomUUID(), "reader", "Widget", 0, 0)
+      await(d.owner.bootstrap.createStandalone(scope, TimestampOffset.Zero, Some(present)))
+      val entered = Promise[SnapshotTransaction]()
+      val callback = Promise[SnapshotDisposition]()
+      val abort = new StandaloneAbort
+      val result = d.reader.bootstrap.standaloneStep(scope, TimestampOffset.Zero, present, abort, 10.seconds) {
+        (tx, _) =>
+          entered.success(tx)
+          callback.future
+      }
+      val handle = await(entered.future)
+      abort.cancel()
+      intercept[CancellationException](await(result))
+      intercept[CancellationException](handle.statement("SELECT 1"))
+      callback.success(ApplySnapshotEffect)
+      assert(await(d.owner.bootstrap.state(scope.generation)).acknowledged == 0L)
+    }
+
+    "finish an admitted ACK before rolling back on cancellation" in withDeployment { d =>
+      import PinnedSnapshotBootstrap.{ ApplySnapshotEffect, StandaloneAbort }
+      import io.r2dbc.spi.{ Connection, ConnectionFactory, ConnectionFactoryMetadata }
+      import java.lang.reflect.{ InvocationTargetException, Proxy }
+      import java.util.concurrent.ConcurrentLinkedQueue
+      import scala.jdk.CollectionConverters._
+      import org.reactivestreams.Publisher
+      import reactor.core.publisher.Mono
+
+      d.install()
+      d.prepareSnapshots()
+      val scope = StandaloneScope(UUID.randomUUID(), "reader", "Widget", 0, 0)
+      await(d.owner.bootstrap.createStandalone(scope, TimestampOffset.Zero, Some(present)))
+      val abort = new StandaloneAbort
+      val events = new ConcurrentLinkedQueue[String]()
+      val closed = scala.concurrent.Promise[Done]()
+      def observe(c: Connection): Connection =
+        Proxy.newProxyInstance(classOf[Connection].getClassLoader, Array(classOf[Connection]),
+          (_, method, args) => {
+            def call(): AnyRef =
+              try method.invoke(c, Option(args).getOrElse(Array.empty[AnyRef]) *)
+              catch { case ex: InvocationTargetException => throw ex.getCause }
+            method.getName match {
+              case "createStatement" if args(0).toString.contains("pinned_snapshot_ack") =>
+                abort.cancel()
+                events.add("ack")
+                call()
+              case "rollbackTransaction" =>
+                events.add("rollback")
+                call()
+              case "close" =>
+                val result = call()
+                closed.trySuccess(Done)
+                result
+              case _ => call()
+            }
+          }).asInstanceOf[Connection]
+      // Intercept only the driver boundary: production constructs and executes all SQL against PostgreSQL.
+      val step = d.reader.observed(delegate =>
+        new ConnectionFactory {
+          override def create(): Publisher[? <: Connection] =
+            Mono.from(delegate.create()).map[Connection](c => observe(c))
+          override def getMetadata: ConnectionFactoryMetadata = delegate.getMetadata
+        })
+      val result = step.standaloneStep(scope, TimestampOffset.Zero, present, abort, 10.seconds) { (tx, row) =>
+        tx.update(tx.statement(s"INSERT INTO ${d.schema}.effects VALUES ($$1)").bind(0, row.persistenceId))
+          .map(_ => ApplySnapshotEffect)
+      }
+      intercept[CancellationException](await(result))
+      await(closed.future)
+      assert(d.effects.isEmpty)
+      assert(await(d.owner.bootstrap.state(scope.generation)).acknowledged == 0L)
+      assert(events.asScala.toList == List("ack", "rollback"))
+    }
+
     "leave ordinary data and count queries usable before any optional objects or privileges exist" in
     withDeployment { d =>
       assert(rows(d.reader.ordinary) == Seq(1L, 2L))
