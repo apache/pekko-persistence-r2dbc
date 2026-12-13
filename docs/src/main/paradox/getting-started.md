@@ -54,7 +54,7 @@ Start with:
 
 Postgres:
 : ```
-docker compose -f docker/docker-compose-postgres.yml up
+docker compose -f docker/docker-compose-postgres.yml up --wait
 ```
 
 Yugabyte:
@@ -76,12 +76,15 @@ Postgres JSONB:
 Yugabyte:
 : @@snip [create_tables.sql](/ddl-scripts/create_tables_yugabyte.sql)
 
-The ddl script can be run in Docker with:
+The DDL scripts can be run in Docker. For PostgreSQL, wait for Compose to report the database as healthy before applying the schema:
 
 Postgres:
 : ```
-docker exec -i docker-postgres-db-1 psql -U postgres -t < ddl-scripts/create_tables_postgres.sql
+docker compose -f docker/docker-compose-postgres.yml exec -T postgres-db \
+  psql -U postgres -v ON_ERROR_STOP=1 < ddl-scripts/create_tables_postgres.sql
 ```
+
+For JSONB payloads, use `ddl-scripts/create_tables_postgres_jsonb.sql` instead.
 
 Yugabyte:
 : ```
@@ -91,7 +94,8 @@ docker exec -i yb-tserver-n1 /home/yugabyte/bin/ysqlsh -h yb-tserver-n1 -t < ddl
 ### MySQL
 
 The plugin sets the `connectionTimeZone` option of the MySQL driver to `UTC` and `forceConnectionTimeZoneToSession` to
-`true`, both with the `driver = "mysql"` setting and with a `url` such as `r2dbc:mysql://...`, so that timestamps are
+`true`, both with the `driver = "mysql"` setting and with a `url` such as `r2dbc:mysql://...`, also when the `url`
+wraps the driver, as `r2dbc:pool:mysql://...` or `r2dbc:proxy:mysql://...` do, so that timestamps are
 stored and read correctly whatever the time zone of the server is, including the local hour that is repeated when
 daylight saving time ends. The database session therefore uses the UTC time zone, and SQL that runs on the plugin's
 connections, for example in a `ChangeHandler` of durable state, sees `NOW()` and `TIMESTAMP` values in UTC.
@@ -121,6 +125,9 @@ The MariaDB dialect requires `use-app-timestamp` and `db-timestamp-monotonic-inc
 transaction timestamp like Postgres.
 
 The `mariadb` dialect must be used with the MariaDB driver, and the MariaDB driver with the `mariadb` dialect.
+
+The driver is also recognized in a `url` that wraps it, such as `r2dbc:pool:mariadb://...` or
+`r2dbc:proxy:mariadb://...`.
 
 The driver doesn't support `java.time.Instant`, so the plugin binds and reads timestamps as `LocalDateTime` in UTC, and
 sets the `timezone` option of the driver to UTC so that the database session uses the UTC time zone. The plugin fails to
@@ -240,6 +247,14 @@ The H2 dialect stores events, snapshots and durable state in `BYTEA` columns, th
 supported. The `connection-factory-options-customizer` is not supported with H2.
 
 ### Dropping the schema
+
+@@@ warning
+
+The PostgreSQL and Yugabyte examples below use the same script. It also drops the default
+@ref:[R2DBC Projection](projection.md) offset and management tables, if present. Recreating those tables does not
+restore saved offsets or pause settings. Projections can reprocess data that is still available from their source.
+
+@@@
 
 Postgres:
 : @@snip [drop_tables.sql](/ddl-scripts/drop_tables_postgres.sql)

@@ -201,6 +201,10 @@ final class QuerySettings(val config: Config) extends ConnectionSettings with Us
 
   val deduplicateCapacity: Int = config.getInt("deduplicate-capacity")
 
+  // not required, for a query config that is defined without the reference.conf as fallback
+  val backtrackingProgressWhenIdle: Boolean =
+    config.hasPath("backtracking-progress-when-idle") && config.getBoolean("backtracking-progress-when-idle")
+
   val journalPayloadCodec: PayloadCodec =
     if (useJsonPayload("payload-column-type")) PayloadCodec.JsonCodec else PayloadCodec.ByteArrayCodec
 

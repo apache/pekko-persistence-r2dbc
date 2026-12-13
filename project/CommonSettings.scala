@@ -28,6 +28,11 @@ object CommonSettings extends AutoPlugin {
     crossVersion := CrossVersion.binary,
     // Setting javac options in common allows IntelliJ IDEA to import them automatically
     Compile / javacOptions ++= Seq("-encoding", "UTF-8", "--release", "17"),
+    // Keep Scala 2.13 on the Java 17 APIs even when sbt runs on a newer JDK.
+    // This also sets Scala 2.13's classfile target to the supported Java 17 minimum.
+    Compile / scalacOptions ++= {
+      if (scalaBinaryVersion.value == "2.13") Seq("-release", "17") else Nil
+    },
     // OrganizeImports needs unused-import diagnostics only while SemanticDB is enabled.
     scalacOptions ++= (if (semanticdbEnabled.value) Seq("-Wunused:imports") else Nil),
     scalacOptions ++= {

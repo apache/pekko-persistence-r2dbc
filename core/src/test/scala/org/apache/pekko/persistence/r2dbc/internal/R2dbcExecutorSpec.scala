@@ -91,6 +91,40 @@ class R2dbcExecutorSpec
 
   "R2dbcExecutor" should {
 
+    "sum batch update counts across all bindings" in {
+      r2dbcExecutor
+        .updateOne("insert batch count fixtures")(
+          _.createStatement(
+            s"insert into $table (col) values ('batch-count-one'), ('batch-count-many'), " +
+            "('batch-count-many'), ('batch-count-many'), ('batch-count-keep')"))
+        .futureValue shouldBe 5L
+
+      r2dbcExecutor
+        .updateInBatch("delete batch count fixtures") { connection =>
+          connection
+            .createStatement(s"delete from $table where col = $$1")
+            .bind(0, "batch-count-one")
+            .add()
+            .bind(0, "batch-count-absent")
+            .add()
+            .bind(0, "batch-count-many")
+        }
+        .futureValue shouldBe 4L
+
+      r2dbcExecutor
+        .select("read remaining batch count fixtures")(
+          _.createStatement(s"select col from $table where col like 'batch-count-%'"),
+          row => Row(row.get("col", classOf[String])))
+        .futureValue shouldBe Vector(Row("batch-count-keep"))
+    }
+
+    "return zero when a statement reports no update count" in {
+      r2dbcExecutor
+        .updateInBatch("set transaction-local option")(
+          _.createStatement("set local application_name = 'r2dbc-executor-batch-count-spec'"))
+        .futureValue shouldBe 0L
+    }
+
     "not log db calls when log-db-calls-exceeding is disabled" in {
       val executor = new R2dbcExecutor(
         connectionFactoryProvider,

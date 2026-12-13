@@ -44,6 +44,7 @@ import pekko.persistence.r2dbc.internal.InstantFactory
 import pekko.persistence.r2dbc.internal.PayloadCodec
 import pekko.persistence.r2dbc.internal.PayloadCodec.RichRow
 import pekko.persistence.r2dbc.internal.R2dbcExecutor
+import pekko.persistence.r2dbc.internal.Sql
 import pekko.persistence.r2dbc.internal.Sql.DialectInterpolation
 import pekko.persistence.r2dbc.internal.h2.H2Connections
 import pekko.persistence.r2dbc.internal.mariadb.MariaDBConnections
@@ -145,6 +146,12 @@ private[r2dbc] class QueryDao(val settings: QuerySettings, connectionFactory: Co
   private val currentDbTimestampSql =
     "SELECT transaction_timestamp() AS db_timestamp"
 
+  /**
+   * Selects the clock that `behindCurrentTimeIntervalCondition` compares `db_timestamp` with, as `db_timestamp`.
+   */
+  protected def behindCurrentTimeClockSql: String =
+    "SELECT transaction_timestamp() AS db_timestamp"
+
   protected def selectColumns(backtracking: Boolean): String =
     if (backtracking)
       "SELECT slice, persistence_id, seq_nr, db_timestamp, statement_timestamp() AS read_db_timestamp, tags, event_ser_id, event_ser_manifest "
@@ -241,13 +248,19 @@ private[r2dbc] class QueryDao(val settings: QuerySettings, connectionFactory: Co
     sql"SELECT DISTINCT(persistence_id) from $journalTable ORDER BY persistence_id LIMIT ?"
 
   private val persistenceIdsForEntityTypeSql =
-    sql"SELECT DISTINCT(persistence_id) from $journalTable WHERE persistence_id LIKE ? ORDER BY persistence_id LIMIT ?"
+    sql"""
+      SELECT DISTINCT(persistence_id) from $journalTable
+      WHERE persistence_id LIKE ? ${Sql.LikeEscapeClause}
+      ORDER BY persistence_id LIMIT ?"""
 
   private val allPersistenceIdsAfterSql =
     sql"SELECT DISTINCT(persistence_id) from $journalTable WHERE persistence_id > ? ORDER BY persistence_id LIMIT ?"
 
   private val persistenceIdsForEntityTypeAfterSql =
-    sql"SELECT DISTINCT(persistence_id) from $journalTable WHERE persistence_id LIKE ? AND persistence_id > ? ORDER BY persistence_id LIMIT ?"
+    sql"""
+      SELECT DISTINCT(persistence_id) from $journalTable
+      WHERE persistence_id LIKE ? ${Sql.LikeEscapeClause} AND persistence_id > ?
+      ORDER BY persistence_id LIMIT ?"""
 
   protected val r2dbcExecutor =
     new R2dbcExecutor(connectionFactory, log, settings.logDbCallsExceeding, closeCallsExceeding)(ec, system)
@@ -260,6 +273,23 @@ private[r2dbc] class QueryDao(val settings: QuerySettings, connectionFactory: Co
       .map {
         case Some(time) => time
         case None       => throw new IllegalStateException(s"Expected one row for: $currentDbTimestampSql")
+      }
+  }
+
+  /**
+   * The current time of the clock that the `behindCurrentTime` condition of `rowsBySlices` is evaluated with. Always
+   * read from the database, also for the dialects where `currentDbTimestamp` is the time of the JVM, because the
+   * clocks of the JVM and the database may differ.
+   */
+  def behindCurrentTimeClock(): Future[Instant] = {
+    val clockSql = behindCurrentTimeClockSql
+    r2dbcExecutor
+      .selectOne("select behind current time clock")(
+        connection => connection.createStatement(clockSql),
+        row => row.get("db_timestamp", classOf[Instant]))
+      .map {
+        case Some(time) => time
+        case None       => throw new IllegalStateException(s"Expected one row for: $clockSql")
       }
   }
 
@@ -411,20 +441,20 @@ private[r2dbc] class QueryDao(val settings: QuerySettings, connectionFactory: Co
           metadata = readMetadata(row)))
 
   def persistenceIds(entityType: String, afterId: Option[String], limit: Long): Source[String, NotUsed] = {
-    val likeStmtPostfix = PersistenceId.DefaultSeparator + "%"
+    val likePattern = Sql.literalLikePrefix(entityType + PersistenceId.DefaultSeparator)
     val result = r2dbcExecutor.select(s"select persistenceIds by entity type")(
       connection =>
         afterId match {
           case Some(after) =>
             connection
               .createStatement(persistenceIdsForEntityTypeAfterSql)
-              .bind(0, entityType + likeStmtPostfix)
+              .bind(0, likePattern)
               .bind(1, after)
               .bind(2, limit)
           case None =>
             connection
               .createStatement(persistenceIdsForEntityTypeSql)
-              .bind(0, entityType + likeStmtPostfix)
+              .bind(0, likePattern)
               .bind(1, limit)
         },
       row => row.get("persistence_id", classOf[String]))

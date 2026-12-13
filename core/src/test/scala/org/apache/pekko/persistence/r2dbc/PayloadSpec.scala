@@ -20,10 +20,19 @@ import pekko.Done
 import pekko.actor.testkit.typed.scaladsl.LogCapturing
 import pekko.actor.testkit.typed.scaladsl.ScalaTestWithActorTestKit
 import pekko.actor.typed.ActorSystem
+import pekko.persistence.FilteredPayload
+import pekko.persistence.SerializedEvent
+import pekko.persistence.query.PersistenceQuery
 import pekko.persistence.r2dbc.TestActors.DurableStatePersister
 import pekko.persistence.r2dbc.TestActors.Persister
+import pekko.persistence.r2dbc.cleanup.scaladsl.EventSourcedCleanup
 import pekko.persistence.r2dbc.internal.PayloadCodec
 import pekko.persistence.r2dbc.internal.PayloadCodec.RichRow
+import pekko.persistence.r2dbc.query.scaladsl.R2dbcReadJournal
+import pekko.persistence.typed.PersistenceId
+import pekko.serialization.SerializationExtension
+import pekko.serialization.Serializers
+import pekko.stream.scaladsl.Sink
 
 import org.scalatest.wordspec.AnyWordSpecLike
 
@@ -43,6 +52,7 @@ object PayloadSpec {
   val config = ConfigFactory
     .parseString("""
     pekko.serialization.jackson.jackson-json.compression.algorithm = off
+    pekko.persistence.r2dbc.cleanup.events-journal-delete-batch-size = 1
     """)
     .withFallback(TestConfig.config)
 
@@ -72,6 +82,8 @@ class PayloadSpec
   import PayloadSpec._
 
   override def typedSystem: ActorSystem[?] = system
+
+  private lazy val query = PersistenceQuery(system).readJournalFor[R2dbcReadJournal](R2dbcReadJournal.Identifier)
 
   private def testJournalPersister(persistenceId: String, msg: Any): Unit = {
     val probe = createTestProbe[Any]()
@@ -173,6 +185,102 @@ class PayloadSpec
 
       val row = selectJournalRow(persistenceId)
       new String(row.payload, UTF_8).clearWhitespace shouldBe """{"a":"b","i":17}""".clearWhitespace
+    }
+
+    "store built-in filtered markers between JSON events and read them without a payload" in {
+      val persistenceId = nextPid(nextEntityType())
+      val first = """{"event": "first"}"""
+      val last = """{"event": "last"}"""
+      val serializer = SerializationExtension(system).findSerializerFor(FilteredPayload)
+      val markerManifest = Serializers.manifestFor(serializer, FilteredPayload)
+      val serializedMarker =
+        new SerializedEvent(serializer.toBinary(FilteredPayload), serializer.identifier, markerManifest)
+      val persister = spawn(Persister(persistenceId))
+      val ack = createTestProbe[Done]()
+      Seq(first, FilteredPayload, serializedMarker, last).foreach { event =>
+        persister ! Persister.PersistWithAck(event, ack.ref)
+        ack.expectMessage(Done)
+      }
+      testKit.stop(persister)
+
+      implicit val codec: PayloadCodec = journalSettings.journalPayloadCodec
+      val expectedMarkerPayload = if (codec == PayloadCodec.JsonCodec) "{}" else ""
+      val markers = r2dbcExecutor
+        .select[(Long, Int, String, String)]("read stored filtered markers")(
+          connection =>
+            connection
+              .createStatement(TestConfig.dialectSql(
+                "select seq_nr, event_ser_id, event_ser_manifest, event_payload " +
+                s"from ${journalSettings.journalTableWithSchema} where persistence_id = ? and seq_nr in (2, 3) order by seq_nr"))
+              .bind(0, persistenceId),
+          row =>
+            (
+              row.get("seq_nr", classOf[java.lang.Long]).longValue,
+              row.get("event_ser_id", classOf[java.lang.Integer]).intValue,
+              row.get("event_ser_manifest", classOf[String]),
+              new String(row.getPayloadOrEmpty("event_payload"), UTF_8)))
+        .futureValue
+      markers shouldBe Seq(
+        (2L, serializer.identifier, markerManifest, expectedMarkerPayload),
+        (3L, serializer.identifier, markerManifest, expectedMarkerPayload))
+
+      val envelopes = query.currentEventsByPersistenceIdTyped[String](persistenceId, 1L, Long.MaxValue)
+        .runWith(Sink.seq)
+        .futureValue
+      envelopes.map(_.sequenceNr) shouldBe Seq(1L, 2L, 3L, 4L)
+      envelopes.map(_.filtered) shouldBe Seq(false, true, true, false)
+      envelopes.map(_.eventOption.map(_.clearWhitespace)) shouldBe
+      Seq(Some(first.clearWhitespace), None, None, Some(last.clearWhitespace))
+
+      val restarted = spawn(Persister(persistenceId))
+      val state = createTestProbe[String]()
+      restarted ! Persister.GetState(state.ref)
+      state.receiveMessage().clearWhitespace shouldBe s"$first|$last".clearWhitespace
+      testKit.stop(restarted)
+    }
+
+    "keep the latest sequence number and snapshot after batched event cleanup" in {
+      val persistenceId = nextPid(nextEntityType())
+      val snapshot = """{"state": "snapshot"}"""
+      val snapshotAck = createTestProbe[Long]()
+      val initial =
+        spawn(Persister.withSnapshotAck(PersistenceId.ofUniqueId(persistenceId), Set.empty, snapshotAck.ref))
+      val ack = createTestProbe[Done]()
+      initial ! Persister.PersistWithAck(snapshot, ack.ref)
+      ack.expectMessage(Done)
+      snapshotAck.expectMessage(1L)
+      initial ! Persister.PersistWithAck("""{"state": "before cleanup"}""", ack.ref)
+      ack.expectMessage(Done)
+      testKit.stop(initial)
+
+      val cleanup = new EventSourcedCleanup(system)
+      cleanup.deleteAllEvents(persistenceId, resetSequenceNumber = false).futureValue shouldBe Done
+
+      val marker = selectJournalRow(persistenceId)
+      marker.seqNr shouldBe 2L
+      val expectedMarkerPayload =
+        if (journalSettings.journalPayloadCodec == PayloadCodec.JsonCodec) "{}" else ""
+      new String(marker.payload, UTF_8) shouldBe expectedMarkerPayload
+      query.currentEventsByPersistenceIdTyped[String](persistenceId, 1L, Long.MaxValue)
+        .runWith(Sink.seq)
+        .futureValue shouldBe empty
+
+      val savedSnapshot = selectSnapshotRow(persistenceId)
+      savedSnapshot.seqNr shouldBe 1L
+      new String(savedSnapshot.payload, UTF_8).clearWhitespace shouldBe snapshot.clearWhitespace
+
+      val restarted = spawn(Persister(persistenceId))
+      val state = createTestProbe[String]()
+      restarted ! Persister.GetState(state.ref)
+      state.receiveMessage().clearWhitespace shouldBe snapshot.clearWhitespace
+      val seqNr = createTestProbe[Long]()
+      restarted ! Persister.GetSeqNr(seqNr.ref)
+      seqNr.expectMessage(2L)
+      restarted ! Persister.PersistWithAck("""{"state": "after cleanup"}""", ack.ref)
+      ack.expectMessage(Done)
+      restarted ! Persister.GetSeqNr(seqNr.ref)
+      seqNr.expectMessage(3L)
+      testKit.stop(restarted)
     }
   }
 

@@ -70,6 +70,15 @@ object MySQLConnectionFactoryProviderSpec {
     mysql-url-not-forced = $${mysql-url} {
       url = "r2dbc:mysql://root:root@localhost:3306/mysql?forceConnectionTimeZoneToSession=false"
     }
+    mysql-pool-url = $${mysql-url} {
+      url = "r2dbc:pool:mysql://root:root@localhost:3306/mysql"
+    }
+    mysql-proxy-url = $${mysql-url} {
+      url = "r2dbc:proxy:mysql://root:root@localhost:3306/mysql"
+    }
+    mysql-pool-proxy-url = $${mysql-url} {
+      url = "r2dbc:pool:proxy:mysql://root:root@localhost:3306/mysql"
+    }
     """)
     .withFallback(ConfigFactory.load())
     .resolve()
@@ -101,6 +110,14 @@ class MySQLConnectionFactoryProviderSpec
     "use the UTC session time zone with a url" in {
       LoggingTestKit.warn(sessionTimeZoneWarning).withOccurrences(0).expect {
         timeZoneOptions("mysql-url") shouldBe TimeZoneOptions("UTC", "true")
+      }
+    }
+
+    "use the UTC session time zone with wrapped urls" in {
+      for (configPath <- Seq("mysql-pool-url", "mysql-proxy-url", "mysql-pool-proxy-url")) {
+        LoggingTestKit.warn(sessionTimeZoneWarning).withOccurrences(0).expect {
+          timeZoneOptions(configPath) shouldBe TimeZoneOptions("UTC", "true")
+        }
       }
     }
 

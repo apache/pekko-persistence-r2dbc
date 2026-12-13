@@ -13,6 +13,8 @@
 
 package org.apache.pekko.persistence.r2dbc.query
 
+import java.util.Optional
+
 import scala.concurrent.duration._
 
 import org.apache.pekko
@@ -26,6 +28,7 @@ import pekko.persistence.r2dbc.TestActors.Persister
 import pekko.persistence.r2dbc.TestConfig
 import pekko.persistence.r2dbc.TestData
 import pekko.persistence.r2dbc.TestDbLifecycle
+import pekko.persistence.r2dbc.query.javadsl.{ R2dbcReadJournal => JavadslR2dbcReadJournal }
 import pekko.persistence.r2dbc.query.scaladsl.R2dbcReadJournal
 import pekko.persistence.typed.PersistenceId
 import pekko.stream.scaladsl.Sink
@@ -106,6 +109,48 @@ class CurrentPersistenceIdsQuerySpec
       result shouldBe entityTypePids.slice(10, 17).map(_.id)
     }
 
+    List(false, true).foreach { paged =>
+      val queryKind = if (paged) "paged Java lookup" else "Scala lookup without a cursor"
+      s"match SQL pattern characters literally in entity types for $queryKind" in {
+        val javadslQuery = PersistenceQuery(testKit.system)
+          .getReadJournalFor(classOf[JavadslR2dbcReadJournal], R2dbcReadJournal.Identifier)
+        val cases = Seq(
+          "order_v2" -> "orderxv2",
+          "rate%type" -> "ratextype",
+          "with!mark" -> "withmark",
+          "with\\mark" -> "withmark")
+        cases.foreach { case (literalName, similarName) =>
+          val prefix = nextEntityType()
+          val entityType = s"$prefix-$literalName"
+          val first = PersistenceId(entityType, "a")
+          val second = PersistenceId(entityType, "b")
+          val other = PersistenceId(s"$prefix-$similarName", "a")
+          val probe = createTestProbe[Done]()
+          Vector(first, second, other).foreach { pid =>
+            val ref = spawn(TestActors.Persister(pid))
+            ref ! Persister.PersistWithAck("value", probe.ref)
+            probe.expectMessage(Done)
+            ref ! Persister.Stop(probe.ref)
+            probe.expectMessage(Done)
+          }
+
+          withClue(s"$entityType: ") {
+            if (paged) {
+              // Start before both entity types, independent of their relative collation order.
+              val result = javadslQuery
+                .currentPersistenceIds(entityType, Optional.of(s"$prefix-"), 10)
+                .asScala
+                .runWith(Sink.seq)
+                .futureValue
+              result shouldBe Seq(first.id, second.id)
+            } else {
+              val result = query.currentPersistenceIds(entityType, None, limit = 10).runWith(Sink.seq).futureValue
+              result shouldBe Seq(first.id, second.id)
+            }
+          }
+        }
+      }
+    }
   }
 
 }

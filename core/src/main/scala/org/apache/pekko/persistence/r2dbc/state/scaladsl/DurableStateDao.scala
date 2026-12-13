@@ -53,6 +53,7 @@ import pekko.persistence.r2dbc.internal.PayloadCodec
 import pekko.persistence.r2dbc.internal.PayloadCodec.RichRow
 import pekko.persistence.r2dbc.internal.PayloadCodec.RichStatement
 import pekko.persistence.r2dbc.internal.R2dbcExecutor
+import pekko.persistence.r2dbc.internal.Sql
 import pekko.persistence.r2dbc.internal.Sql.DialectInterpolation
 import pekko.persistence.r2dbc.internal.h2.H2Connections
 import pekko.persistence.r2dbc.internal.mariadb.MariaDBConnections
@@ -185,10 +186,10 @@ private[r2dbc] class DurableStateDao(settings: StateSettings, connectionFactory:
     FROM $table WHERE persistence_id = ?"""
   }
 
-  protected def selectBucketsSql(minSlice: Int, maxSlice: Int): String = {
+  protected def selectBucketsSql(table: String, minSlice: Int, maxSlice: Int): String = {
     sql"""
      SELECT extract(EPOCH from db_timestamp)::BIGINT / 10 AS bucket, count(*) AS count
-     FROM $stateTable
+     FROM $table
      WHERE entity_type = ?
      AND ${sliceCondition(minSlice, maxSlice)}
      AND db_timestamp >= ? AND db_timestamp <= ?
@@ -304,15 +305,22 @@ private[r2dbc] class DurableStateDao(settings: StateSettings, connectionFactory:
     sql"SELECT persistence_id from $table ORDER BY persistence_id LIMIT ?"
 
   private def persistenceIdsForEntityTypeSql(table: String): String =
-    sql"SELECT persistence_id from $table WHERE persistence_id LIKE ? ORDER BY persistence_id LIMIT ?"
+    sql"""
+      SELECT persistence_id from $table
+      WHERE persistence_id LIKE ? ${Sql.LikeEscapeClause}
+      ORDER BY persistence_id LIMIT ?"""
 
   private def allPersistenceIdsAfterSql(table: String): String =
     sql"SELECT persistence_id from $table WHERE persistence_id > ? ORDER BY persistence_id LIMIT ?"
 
   private def persistenceIdsForEntityTypeAfterSql(table: String): String =
-    sql"SELECT persistence_id from $table WHERE persistence_id LIKE ? AND persistence_id > ? ORDER BY persistence_id LIMIT ?"
+    sql"""
+      SELECT persistence_id from $table
+      WHERE persistence_id LIKE ? ${Sql.LikeEscapeClause} AND persistence_id > ?
+      ORDER BY persistence_id LIMIT ?"""
 
   protected def stateBySlicesRangeSql(
+      table: String,
       maxDbTimestampParam: Boolean,
       behindCurrentTime: FiniteDuration,
       backtracking: Boolean,
@@ -335,7 +343,7 @@ private[r2dbc] class DurableStateDao(settings: StateSettings, connectionFactory:
 
     sql"""
       $selectColumns
-      FROM $stateTable
+      FROM $table
       WHERE entity_type = ?
       AND ${sliceCondition(minSlice, maxSlice)}
       AND db_timestamp >= ? $maxDbTimestampParamCondition $behindCurrentTimeIntervalCondition
@@ -682,11 +690,13 @@ private[r2dbc] class DurableStateDao(settings: StateSettings, connectionFactory:
       toTimestamp: Option[Instant],
       behindCurrentTime: FiniteDuration,
       backtracking: Boolean): Source[SerializedStateRow, NotUsed] = {
+    val table = settings.getDurableStateTableWithSchema(entityType)
     val result = r2dbcExecutor.select(s"select stateBySlices [$minSlice - $maxSlice]")(
       connection => {
         val stmt = connection
           .createStatement(
             stateBySlicesRangeSql(
+              table,
               maxDbTimestampParam = toTimestamp.isDefined,
               behindCurrentTime,
               backtracking,
@@ -745,20 +755,20 @@ private[r2dbc] class DurableStateDao(settings: StateSettings, connectionFactory:
 
   def persistenceIds(entityType: String, afterId: Option[String], limit: Long): Source[String, NotUsed] = {
     val table = settings.getDurableStateTableWithSchema(entityType)
-    val likeStmtPostfix = PersistenceId.DefaultSeparator + "%"
+    val likePattern = Sql.literalLikePrefix(entityType + PersistenceId.DefaultSeparator)
     val result = r2dbcExecutor.select(s"select persistenceIds by entity type")(
       connection =>
         afterId match {
           case Some(after) =>
             connection
               .createStatement(persistenceIdsForEntityTypeAfterSql(table))
-              .bind(0, entityType + likeStmtPostfix)
+              .bind(0, likePattern)
               .bind(1, after)
               .bind(2, limit)
           case None =>
             connection
               .createStatement(persistenceIdsForEntityTypeSql(table))
-              .bind(0, entityType + likeStmtPostfix)
+              .bind(0, likePattern)
               .bind(1, limit)
         },
       row => row.get("persistence_id", classOf[String]))
@@ -859,10 +869,11 @@ private[r2dbc] class DurableStateDao(settings: StateSettings, connectionFactory:
       }
     }
 
+    val table = settings.getDurableStateTableWithSchema(entityType)
     val result = r2dbcExecutor.select(s"select bucket counts [$minSlice - $maxSlice]")(
       connection =>
         connection
-          .createStatement(selectBucketsSql(minSlice, maxSlice))
+          .createStatement(selectBucketsSql(table, minSlice, maxSlice))
           .bind(0, entityType)
           .bind(1, fromTimestamp)
           .bind(2, toTimestamp)

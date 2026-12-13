@@ -54,6 +54,9 @@ private[r2dbc] class H2QueryDao(
     else
       s"SELECT slice, persistence_id, seq_nr, db_timestamp, $statementTimestampSql AS read_db_timestamp, tags, event_ser_id, event_ser_manifest, event_payload, meta_ser_id, meta_ser_manifest, meta_payload "
 
+  override protected def behindCurrentTimeClockSql: String =
+    "SELECT CURRENT_TIMESTAMP AS db_timestamp"
+
   override protected def behindCurrentTimeIntervalCondition(behindCurrentTime: FiniteDuration): String =
     if (behindCurrentTime > Duration.Zero)
       s"AND db_timestamp < CURRENT_TIMESTAMP - interval '${behindCurrentTime.toMillis.toDouble / 1000}' second"

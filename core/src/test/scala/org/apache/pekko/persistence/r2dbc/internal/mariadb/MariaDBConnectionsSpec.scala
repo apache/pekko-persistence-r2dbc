@@ -144,8 +144,10 @@ class MariaDBConnectionsSpec extends AnyWordSpec with TestSuite with Matchers {
       driver("postgresql") shouldBe false
       url("r2dbc:mariadb://localhost:3306/db") shouldBe true
       url("r2dbc:mysql://localhost:3306/db") shouldBe false
-      // the plugin has its own connection pool, a pool url would nest r2dbc-pool in it
-      url("r2dbc:pool:mariadb://localhost:3306/db") shouldBe false
+      url("r2dbc:pool:mariadb://localhost:3306/db") shouldBe true
+      url("r2dbc:proxy:mariadb://localhost:3306/db") shouldBe true
+      url("r2dbc:pool:proxy:mariadb://localhost:3306/db") shouldBe true
+      driver("MariaDB") shouldBe true
     }
 
     "set the UTC session time zone" in {
@@ -206,6 +208,9 @@ class MariaDBConnectionsSpec extends AnyWordSpec with TestSuite with Matchers {
       MariaDBConnections.requireMatchingDialect(
         Dialect.MariaDB,
         connectionFactoryConfig("url = \"r2dbc:mariadb://localhost:3306/db\""))
+      MariaDBConnections.requireMatchingDialect(
+        Dialect.MariaDB,
+        connectionFactoryConfig("url = \"r2dbc:pool:proxy:mariadb://localhost:3306/db\""))
 
       intercept[IllegalArgumentException] {
         MariaDBConnections.requireMatchingDialect(Dialect.MySQL, connectionFactoryConfig("driver = mariadb"))
@@ -218,11 +223,9 @@ class MariaDBConnectionsSpec extends AnyWordSpec with TestSuite with Matchers {
       intercept[IllegalArgumentException] {
         MariaDBConnections.requireMatchingDialect(Dialect.MariaDB, connectionFactoryConfig("driver = mysql"))
       }.getMessage should include("The mariadb dialect requires the MariaDB driver")
-      intercept[IllegalArgumentException] {
-        MariaDBConnections.requireMatchingDialect(
-          Dialect.MariaDB,
-          connectionFactoryConfig("url = \"r2dbc:pool:mariadb://localhost:3306/db\""))
-      }.getMessage should include("The mariadb dialect requires the MariaDB driver")
+      MariaDBConnections.requireMatchingDialect(
+        Dialect.MariaDB,
+        connectionFactoryConfig("url = \"r2dbc:pool:mariadb://localhost:3306/db\""))
     }
   }
 

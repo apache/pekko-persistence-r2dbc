@@ -98,7 +98,8 @@ class R2dbcDurableStateStore[A] @InternalApi() (scalaStore: ScalaR2dbcDurableSta
    *
    * Note: to reuse existing index, the actual query filters entity types based on persistence_id column and sql LIKE
    * operator. Hence the persistenceId must start with an entity type followed by default separator ("|") from
-   * [[org.apache.pekko.persistence.typed.PersistenceId PersistenceId]].
+   * [[org.apache.pekko.persistence.typed.PersistenceId PersistenceId]]. Percent and underscore in the
+   * entity type name are interpreted literally.
    *
    * @param entityType
    *   The entity type name.

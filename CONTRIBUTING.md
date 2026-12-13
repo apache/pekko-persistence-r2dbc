@@ -4,20 +4,21 @@
 
 The tests expect a locally running database.
 
-It can be started with the docker-compose file in the docker folder:
+Use the Compose file below to start PostgreSQL and wait for its health check before creating the schema:
 
 ```
-docker compose -f docker/docker-compose-postgres.yml up
+docker compose -f docker/docker-compose-postgres.yml up --wait
 ```
 
 ```
-docker exec -i docker-postgres-db-1 psql -U postgres -t < ddl-scripts/create_tables_postgres.sql
+docker compose -f docker/docker-compose-postgres.yml exec -T postgres-db \
+  psql -U postgres -v ON_ERROR_STOP=1 < ddl-scripts/create_tables_postgres.sql
 ```
 
 ## Some useful debug queries for Postgres
 
 ```
-docker exec -it docker-postgres-db-1 psql -U postgres
+docker compose -f docker/docker-compose-postgres.yml exec postgres-db psql -U postgres
 ```
 
 ```

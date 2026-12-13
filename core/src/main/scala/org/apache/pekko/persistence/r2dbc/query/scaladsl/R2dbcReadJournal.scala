@@ -133,7 +133,10 @@ final class R2dbcReadJournal(system: ExtendedActorSystem, config: Config, cfgPat
   private def deserializePayload[Event](row: SerializedJournalRow): Option[Event] =
     row.payload.map(payload => serialization.deserialize(payload, row.serId, row.serManifest).get.asInstanceOf[Event])
 
-  private def createBySlice(dao: QueryDao): BySliceQuery[SerializedJournalRow, EventEnvelope[Any]] = {
+  private def createBySlice(
+      dao: QueryDao,
+      progressMarker: Option[BySliceQuery.ProgressMarker[EventEnvelope[Any]]])
+      : BySliceQuery[SerializedJournalRow, EventEnvelope[Any]] = {
     val createEnvelope: (TimestampOffset, SerializedJournalRow) => EventEnvelope[Any] = (offset, row) => {
       val event = deserializePayload[Any](row)
       val metadata = row.metadata.map(meta => serialization.deserialize(meta.payload, meta.serId, meta.serManifest).get)
@@ -156,10 +159,40 @@ final class R2dbcReadJournal(system: ExtendedActorSystem, config: Config, cfgPat
 
     val extractOffset: EventEnvelope[Any] => TimestampOffset = env => env.offset.asInstanceOf[TimestampOffset]
 
-    new BySliceQuery(dao, createEnvelope, extractOffset, settings, log)(typedSystem.executionContext)
+    new BySliceQuery(dao, createEnvelope, extractOffset, settings, log, progressMarker)(
+      typedSystem.executionContext)
   }
 
-  private val _bySlice = createBySlice(queryDao)
+  private val _bySlice = {
+    // Opt-in with backtracking-progress-when-idle. Only skipPubSubTooFarAhead uses (and removes) the progress
+    // markers, so they are only emitted when it is in the stream. Without the progress marker the backtracking
+    // queries never read past the position of the normal queries.
+    val progressMarker =
+      if (settings.backtrackingProgressWhenIdle && settings.journalPublishEvents && settings.backtrackingEnabled)
+        Some(BySliceQuery.ProgressMarker[EventEnvelope[Any]](
+          createBacktrackingProgressEnvelope,
+          EnvelopeOrigin.fromBacktrackingProgress,
+          () => queryDao.behindCurrentTimeClock()))
+      else None
+
+    createBySlice(queryDao, progressMarker)
+  }
+
+  private def createBacktrackingProgressEnvelope(
+      entityType: String,
+      slice: Int,
+      timestamp: Instant): EventEnvelope[Any] =
+    new EventEnvelope[Any](
+      TimestampOffset(timestamp, timestamp, Map.empty),
+      PersistenceId(entityType, "_backtracking-progress").id,
+      0L,
+      None,
+      timestamp.toEpochMilli,
+      None,
+      entityType,
+      slice,
+      filtered = true,
+      source = EnvelopeOrigin.SourceBacktrackingProgress)
 
   private def bySlice[Event]: BySliceQuery[SerializedJournalRow, EventEnvelope[Event]] =
     _bySlice.asInstanceOf[BySliceQuery[SerializedJournalRow, EventEnvelope[Event]]]
@@ -194,7 +227,8 @@ final class R2dbcReadJournal(system: ExtendedActorSystem, config: Config, cfgPat
       minSlice: Int,
       maxSlice: Int,
       offset: TimestampOffset): Source[EventEnvelope[Event], NotUsed] = {
-    val query = createBySlice(QueryDao.forPinnedSnapshots(settings, config, generation))
+    // Wake-ups do not merge PubSub envelopes. There is no skipPubSubTooFarAhead stage to remove progress markers.
+    val query = createBySlice(QueryDao.forPinnedSnapshots(settings, config, generation), progressMarker = None)
       .asInstanceOf[BySliceQuery[SerializedJournalRow, EventEnvelope[Event]]]
     if (settings.journalPublishEvents)
       query.liveBySlicesWithWakeups(logPrefix, entityType, minSlice, maxSlice, offset,
@@ -487,11 +521,22 @@ final class R2dbcReadJournal(system: ExtendedActorSystem, config: Config, cfgPat
    * The events are read from the given offset, not from the min timestamp of the snapshots (as in the original Akka
    * implementation). Entities without a snapshot, or with a snapshot that was not found by the snapshot query, can have
    * events before that timestamp and those would otherwise be missed.
+   *
+   * With backtracking, the entry of a persistence id is kept until the normal queries have read past its snapshot
+   * and backtracking has read past it after that. Backtracking that reads past the snapshot before the normal
+   * queries doesn't count. That happens in a backtracking round that starts when the query is caught up, which
+   * reads up to `backtracking.behind-current-time` and that can be ahead of the `behind-current-time` of the normal
+   * queries. Such a round doesn't move the backtracking position past the position of the normal queries, see
+   * `BySliceQuery.QueryState.backtrackingRecovery`, so the following rounds read the same events again. Once the
+   * normal queries have read past the snapshot, the backtracking queries read the events up to it in timestamp
+   * order and keep their position, and don't read them again.
    */
   private def filterEventsBeforeSnapshots[Event](
       snapshotOffsets: Map[String, (Long, Instant)],
       backtrackingEnabled: Boolean): EventEnvelope[Event] => Boolean = {
     var _snapshotOffsets = snapshotOffsets
+    // persistence ids for which the normal queries have read past the snapshot
+    var passedByQuery = Set.empty[String]
     env => {
       if (_snapshotOffsets.isEmpty)
         true
@@ -499,11 +544,16 @@ final class R2dbcReadJournal(system: ExtendedActorSystem, config: Config, cfgPat
         _snapshotOffsets.get(env.persistenceId) match {
           case None                     => true
           case Some((snapshotSeqNr, _)) =>
-            // release memory by removing from the _snapshotOffsets Map
-            if (env.sequenceNr == snapshotSeqNr &&
-              ((backtrackingEnabled && env.source == EnvelopeOrigin.SourceBacktracking) ||
-              (!backtrackingEnabled && env.source == EnvelopeOrigin.SourceQuery))) {
-              _snapshotOffsets -= env.persistenceId
+            if (env.sequenceNr >= snapshotSeqNr) {
+              // release memory by removing from the _snapshotOffsets Map, but not before both have passed, because
+              // the other one would emit the events before the snapshot
+              if (env.source == EnvelopeOrigin.SourceQuery) {
+                if (backtrackingEnabled) passedByQuery += env.persistenceId
+                else _snapshotOffsets -= env.persistenceId
+              } else if (env.source == EnvelopeOrigin.SourceBacktracking && passedByQuery.contains(env.persistenceId)) {
+                _snapshotOffsets -= env.persistenceId
+                passedByQuery -= env.persistenceId
+              }
             }
 
             env.sequenceNr > snapshotSeqNr
@@ -546,15 +596,30 @@ final class R2dbcReadJournal(system: ExtendedActorSystem, config: Config, cfgPat
       .map { env =>
         env.eventOption match {
           case Some(se: SerializedEvent) =>
-            env.withEvent(deserializeEvent(se))
+            val event = deserializeEvent(se)
+            if (event eq FilteredPayload)
+              new EventEnvelope[Event](
+                env.offset,
+                env.persistenceId,
+                env.sequenceNr,
+                None,
+                env.timestamp,
+                env.eventMetadata,
+                env.entityType,
+                env.slice,
+                filtered = true,
+                source = env.source,
+                tags = env.tags)
+            else
+              env.withEvent(event.asInstanceOf[Event])
           case _ => env
         }
       }
       .mapMaterializedValue(_ => NotUsed)
   }
 
-  private def deserializeEvent[Event](se: SerializedEvent): Event =
-    serialization.deserialize(se.bytes, se.serializerId, se.serializerManifest).get.asInstanceOf[Event]
+  private def deserializeEvent(se: SerializedEvent): AnyRef =
+    serialization.deserialize(se.bytes, se.serializerId, se.serializerManifest).get
 
   private def mergeDbAndPubSubSources[Event](
       dbSource: Source[EventEnvelope[Event], NotUsed],
@@ -622,8 +687,17 @@ final class R2dbcReadJournal(system: ExtendedActorSystem, config: Config, cfgPat
             env.offset match {
               case t: TimestampOffset =>
                 if (EnvelopeOrigin.fromBacktracking(env)) {
-                  latestBacktracking = t.timestamp
+                  // never move back: a backtracking round can re-read events from before a progress marker
+                  if (t.timestamp.isAfter(latestBacktracking)) latestBacktracking = t.timestamp
                   env :: Nil
+                } else if (EnvelopeOrigin.fromBacktrackingProgress(env)) {
+                  if (t.timestamp.isAfter(latestBacktracking)) latestBacktracking = t.timestamp
+                  log.debug(
+                    "Backtracking of entity type [{}] from slice [{}] has read all events before [{}].",
+                    env.entityType,
+                    env.slice: java.lang.Integer,
+                    t.timestamp)
+                  Nil // not an event, never emitted
                 } else if (EnvelopeOrigin.fromPubSub(env) && latestBacktracking == Instant.EPOCH) {
                   log.trace(
                     "Dropping pubsub event for persistenceId [{}] seqNr [{}] because no event from backtracking yet.",
@@ -860,7 +934,8 @@ final class R2dbcReadJournal(system: ExtendedActorSystem, config: Config, cfgPat
    *
    * Note: to reuse existing index, the actual query filters entity types based on persistence_id column and sql LIKE
    * operator. Hence the persistenceId must start with an entity type followed by default separator ("|") from
-   * [[org.apache.pekko.persistence.typed.PersistenceId PersistenceId]].
+   * [[org.apache.pekko.persistence.typed.PersistenceId PersistenceId]]. Percent and underscore in the
+   * entity type name are interpreted literally.
    *
    * @param entityType
    *   The entity type name.

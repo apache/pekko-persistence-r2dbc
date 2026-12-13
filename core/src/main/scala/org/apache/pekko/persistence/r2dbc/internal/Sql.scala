@@ -27,6 +27,29 @@ import pekko.persistence.r2dbc.Dialect
 @InternalStableApi
 object Sql {
 
+  private val LikeEscapeCharacter = '!'
+  private[r2dbc] val LikeEscapeClause = s"ESCAPE '$LikeEscapeCharacter'"
+
+  /** A LIKE pattern for a literal prefix, using [[LikeEscapeClause]]. */
+  private[r2dbc] def literalLikePrefix(prefix: String): String = {
+    def reserved(c: Char): Boolean = c == LikeEscapeCharacter || c == '%' || c == '_'
+
+    var i = 0
+    while (i < prefix.length && !reserved(prefix.charAt(i))) i += 1
+    if (i == prefix.length) prefix + "%"
+    else {
+      val pattern = new java.lang.StringBuilder(prefix.length + 2)
+      pattern.append(prefix, 0, i)
+      while (i < prefix.length) {
+        val c = prefix.charAt(i)
+        if (reserved(c)) pattern.append(LikeEscapeCharacter)
+        pattern.append(c)
+        i += 1
+      }
+      pattern.append('%').toString
+    }
+  }
+
   /**
    * INTERNAL API
    */
