@@ -13,6 +13,11 @@
 
 package org.apache.pekko.persistence.r2dbc.cleanup.scaladsl
 
+import java.time.Instant
+
+import scala.concurrent.duration._
+import scala.jdk.FutureConverters._
+
 import org.apache.pekko
 import pekko.Done
 import pekko.actor.testkit.typed.scaladsl.LogCapturing
@@ -20,11 +25,18 @@ import pekko.actor.testkit.typed.scaladsl.LoggingTestKit
 import pekko.actor.testkit.typed.scaladsl.ScalaTestWithActorTestKit
 import pekko.actor.typed.ActorSystem
 import pekko.actor.typed.scaladsl.Behaviors
+import pekko.persistence.query.Offset
+import pekko.persistence.query.PersistenceQuery
+import pekko.persistence.query.TimestampOffset
+import pekko.persistence.query.typed.EventEnvelope
 import pekko.persistence.r2dbc.TestActors.Persister
 import pekko.persistence.r2dbc.TestConfig
 import pekko.persistence.r2dbc.TestData
 import pekko.persistence.r2dbc.TestDbLifecycle
+import pekko.persistence.r2dbc.cleanup.javadsl
+import pekko.persistence.r2dbc.query.scaladsl.R2dbcReadJournal
 import pekko.persistence.typed.PersistenceId
+import pekko.stream.scaladsl.Sink
 
 import org.scalatest.wordspec.AnyWordSpecLike
 
@@ -52,6 +64,28 @@ class EventSourcedCleanupSpec
     with LogCapturing {
 
   override def typedSystem: ActorSystem[?] = system
+
+  private def currentEvents(entityType: String): Seq[EventEnvelope[Any]] =
+    PersistenceQuery(system)
+      .readJournalFor[R2dbcReadJournal](R2dbcReadJournal.Identifier)
+      .currentEventsBySlices[Any](entityType, 0, persistenceExt.numberOfSlices - 1, Offset.noOffset)
+      .runWith(Sink.seq)
+      .futureValue
+
+  private def timestampOf(envelope: EventEnvelope[Any]): Instant =
+    envelope.offset.asInstanceOf[TimestampOffset].timestamp
+
+  // alternates between the persistence ids
+  private def persistEvents(pids: Seq[PersistenceId], numberOfEvents: Int): Unit = {
+    val ackProbe = createTestProbe[Done]()
+    val persisters = pids.map(pid => spawn(Persister(pid)))
+    (1 to numberOfEvents).foreach { n =>
+      persisters((n - 1) % persisters.size) ! Persister.PersistWithAck(n, ackProbe.ref)
+      ackProbe.expectMessage(Done)
+      ackProbe.expectNoMessage(1.millis) // just to be sure that events have different timestamps
+    }
+    persisters.foreach(testKit.stop(_))
+  }
 
   "EventSourcedCleanup" must {
     "delete events for one persistenceId" in {
@@ -344,6 +378,71 @@ class EventSourcedCleanupSpec
         // from replaying remaining events
         stateProbe.expectMessage("4|5|6|7|8|9|10")
       }
+    }
+
+    "delete events for one persistenceId before timestamp" in {
+      val entityType = nextEntityType()
+      val pid1 = PersistenceId(entityType, "a")
+      val pid2 = PersistenceId(entityType, "b")
+      persistEvents(Vector(pid1, pid2), 10)
+
+      val eventsBefore = currentEvents(entityType)
+      eventsBefore.size shouldBe 10
+      eventsBefore.last.persistenceId shouldBe pid2.id
+
+      // we remove all except last for pid2, and pid1 should remain untouched
+      val cleanup = new EventSourcedCleanup(system)
+      cleanup.deleteEventsBefore(pid2.id, timestampOf(eventsBefore.last)).futureValue
+
+      val eventsAfter = currentEvents(entityType)
+      eventsAfter.filter(_.persistenceId == pid1.id).map(_.sequenceNr) shouldBe (1L to 5L)
+      eventsAfter.filter(_.persistenceId == pid2.id).map(_.sequenceNr) shouldBe Seq(5L)
+    }
+
+    "delete events for slice before timestamp" in {
+      val entityType = nextEntityType()
+      val otherEntityType = nextEntityType()
+      val pid1 = PersistenceId(entityType, "a")
+      val pid2 = PersistenceId(entityType, "b")
+      val slice = persistenceExt.sliceForPersistenceId(pid2.id)
+      persistenceExt.sliceForPersistenceId(pid1.id) should not be slice
+      // same slice, but another entity type
+      val otherPid = Iterator
+        .from(1)
+        .map(n => PersistenceId(otherEntityType, n.toString))
+        .find(pid => persistenceExt.sliceForPersistenceId(pid.id) == slice)
+        .get
+      persistEvents(Vector(otherPid), 2)
+      persistEvents(Vector(pid1, pid2), 10)
+
+      val eventsBefore = currentEvents(entityType)
+      eventsBefore.size shouldBe 10
+      eventsBefore.last.persistenceId shouldBe pid2.id
+
+      // we remove all except last for pid2, and the others should remain untouched
+      val cleanup = new EventSourcedCleanup(system)
+      cleanup.deleteEventsBefore(entityType, slice, timestampOf(eventsBefore.last)).futureValue
+
+      val eventsAfter = currentEvents(entityType)
+      eventsAfter.filter(_.persistenceId == pid1.id).map(_.sequenceNr) shouldBe (1L to 5L)
+      eventsAfter.filter(_.persistenceId == pid2.id).map(_.sequenceNr) shouldBe Seq(5L)
+      currentEvents(otherEntityType).map(_.sequenceNr) shouldBe Seq(1L, 2L)
+    }
+
+    "delete events before timestamp with the Java API" in {
+      val entityType = nextEntityType()
+      val pid = PersistenceId(entityType, "a")
+      persistEvents(Vector(pid), 5)
+      val events = currentEvents(entityType)
+      events.size shouldBe 5
+
+      val cleanup = new javadsl.EventSourcedCleanup(system)
+      cleanup.deleteEventsBefore(pid.id, timestampOf(events(2))).asScala.futureValue
+      currentEvents(entityType).map(_.sequenceNr) shouldBe Seq(3L, 4L, 5L)
+
+      val slice = persistenceExt.sliceForPersistenceId(pid.id)
+      cleanup.deleteEventsBefore(entityType, slice, timestampOf(events(4))).asScala.futureValue
+      currentEvents(entityType).map(_.sequenceNr) shouldBe Seq(5L)
     }
   }
 

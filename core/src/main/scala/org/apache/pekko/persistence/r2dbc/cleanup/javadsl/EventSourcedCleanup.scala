@@ -13,6 +13,7 @@
 
 package org.apache.pekko.persistence.r2dbc.cleanup.javadsl
 
+import java.time.Instant
 import java.util.concurrent.CompletionStage
 import java.util.{ List => JList }
 
@@ -77,6 +78,50 @@ final class EventSourcedCleanup private (delegate: s.EventSourcedCleanup) {
    */
   def deleteAllEvents(persistenceIds: JList[String], resetSequenceNumber: Boolean): CompletionStage[Done] =
     delegate.deleteAllEvents(persistenceIds.asScala.toVector, resetSequenceNumber).asJava
+
+  /**
+   * Delete events before a timestamp for the given persistence id. Snapshots are not deleted.
+   *
+   * This can be useful when the events are only used by Projections and are not needed for recovery of the entity. The
+   * timestamp may correspond to the offset timestamp of the Projections, if events are not needed after all
+   * Projections have processed them.
+   *
+   * Be aware that if all events of a persistence id are removed, the sequence number will start from 1 again if an
+   * `EventSourcedBehavior` with the same persistence id is used again. That includes the marker that keeps the sequence
+   * number after events have been deleted with `resetSequenceNumber = false`.
+   *
+   * All matching events are deleted in a single statement, `events-journal-delete-batch-size` is not used.
+   *
+   * @param persistenceId
+   *   the persistence id to delete for
+   * @param timestamp
+   *   timestamp (exclusive) to delete up to
+   */
+  def deleteEventsBefore(persistenceId: String, timestamp: Instant): CompletionStage[Done] =
+    delegate.deleteEventsBefore(persistenceId, timestamp).asJava
+
+  /**
+   * Delete events before a timestamp for the given entity type and slice. Snapshots are not deleted.
+   *
+   * This can be useful when the events are only used by Projections and are not needed for recovery of the entity. The
+   * timestamp may correspond to the offset timestamp of the Projections, if events are not needed after all
+   * Projections have processed them.
+   *
+   * Be aware that if all events of a persistence id are removed, the sequence number will start from 1 again if an
+   * `EventSourcedBehavior` with the same persistence id is used again. That includes the marker that keeps the sequence
+   * number after events have been deleted with `resetSequenceNumber = false`.
+   *
+   * All matching events are deleted in a single statement, `events-journal-delete-batch-size` is not used.
+   *
+   * @param entityType
+   *   the entity type to delete for
+   * @param slice
+   *   the slice to delete for
+   * @param timestamp
+   *   timestamp (exclusive) to delete up to
+   */
+  def deleteEventsBefore(entityType: String, slice: Int, timestamp: Instant): CompletionStage[Done] =
+    delegate.deleteEventsBefore(entityType, slice, timestamp).asJava
 
   /**
    * Delete snapshots related to one single `persistenceId`. Events are not deleted.
