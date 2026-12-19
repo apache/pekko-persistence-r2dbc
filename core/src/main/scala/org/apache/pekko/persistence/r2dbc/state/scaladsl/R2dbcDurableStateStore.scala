@@ -13,6 +13,9 @@
 
 package org.apache.pekko.persistence.r2dbc.state.scaladsl
 
+import java.time.Instant
+import java.util.UUID
+
 import scala.concurrent.{ ExecutionContext, Future }
 
 import org.apache.pekko
@@ -22,6 +25,8 @@ import pekko.actor.ExtendedActorSystem
 import pekko.actor.typed.ActorSystem
 import pekko.actor.typed.scaladsl.adapter._
 import pekko.persistence.Persistence
+import pekko.persistence.PersistentRepr
+import pekko.persistence.journal.Tagged
 import pekko.persistence.query.DeletedDurableState
 import pekko.persistence.query.DurableStateChange
 import pekko.persistence.query.Offset
@@ -29,12 +34,19 @@ import pekko.persistence.query.TimestampOffset
 import pekko.persistence.query.UpdatedDurableState
 import pekko.persistence.query.scaladsl.DurableStateStorePagedPersistenceIdsQuery
 import pekko.persistence.query.typed.scaladsl.DurableStateStoreBySliceQuery
+import pekko.persistence.r2dbc.Dialect
 import pekko.persistence.r2dbc.StateSettings
 import pekko.persistence.r2dbc.internal.BySliceQuery
 import pekko.persistence.r2dbc.internal.ContinuousQuery
+import pekko.persistence.r2dbc.internal.InstantFactory
+import pekko.persistence.r2dbc.internal.PubSub
+import pekko.persistence.r2dbc.journal.JournalDao
+import pekko.persistence.r2dbc.journal.JournalDao.SerializedJournalRow
+import pekko.persistence.r2dbc.journal.R2dbcJournal
 import pekko.persistence.r2dbc.state.scaladsl.DurableStateDao.SerializedStateRow
-import pekko.persistence.state.scaladsl.DurableStateUpdateStore
+import pekko.persistence.state.scaladsl.DurableStateUpdateWithChangeEventStore
 import pekko.persistence.state.scaladsl.GetObjectResult
+import pekko.persistence.typed.PersistenceId
 import pekko.serialization.SerializationExtension
 import pekko.serialization.Serializers
 import pekko.stream.scaladsl.Source
@@ -54,7 +66,7 @@ object R2dbcDurableStateStore {
 }
 
 class R2dbcDurableStateStore[A](system: ExtendedActorSystem, config: Config, cfgPath: String)
-    extends DurableStateUpdateStore[A]
+    extends DurableStateUpdateWithChangeEventStore[A]
     with DurableStateStoreBySliceQuery[A]
     with DurableStateStorePagedPersistenceIdsQuery[A] {
   import R2dbcDurableStateStore.PersistenceIdsQueryState
@@ -68,6 +80,13 @@ class R2dbcDurableStateStore[A](system: ExtendedActorSystem, config: Config, cfg
   private val persistenceExt = Persistence(system)
 
   private val stateDao = DurableStateDao.fromConfig(settings, config)
+
+  private val changeEventWriterUuid = UUID.randomUUID().toString
+
+  // only used for change events
+  private lazy val pubSub: Option[PubSub] =
+    if (settings.changeEventJournalSettings.journalPublishEvents) Some(PubSub(typedSystem))
+    else None
 
   private val bySlice: BySliceQuery[SerializedStateRow, DurableStateChange[A]] = {
     val createEnvelope: (TimestampOffset, SerializedStateRow) => DurableStateChange[A] = (offset, row) => {
@@ -115,12 +134,40 @@ class R2dbcDurableStateStore[A](system: ExtendedActorSystem, config: Config, cfg
    * the existing stored `revision` + 1 isn't equal to the given `revision`. This optimistic locking check can be
    * disabled with configuration `assert-single-writer`.
    */
-  override def upsertObject(persistenceId: String, revision: Long, value: A, tag: String): Future[Done] = {
+  override def upsertObject(persistenceId: String, revision: Long, value: A, tag: String): Future[Done] =
+    internalUpsertObject(persistenceId, revision, value, tag, changeEvent = None)
+
+  /**
+   * Insert the value if `revision` is 1, which will fail with `IllegalStateException` if there is already a stored
+   * value for the given `persistenceId`. Otherwise update the value, which will fail with `IllegalStateException` if
+   * the existing stored `revision` + 1 isn't equal to the given `revision`. This optimistic locking check can be
+   * disabled with configuration `assert-single-writer`.
+   *
+   * The `changeEvent` is written to the event journal in the same transaction as the Durable State upsert. Same
+   * `persistenceId` is used in the journal and the `revision` is used as `sequenceNr`.
+   *
+   * @since 2.0.0
+   */
+  override def upsertObject(
+      persistenceId: String,
+      revision: Long,
+      value: A,
+      tag: String,
+      changeEvent: Any): Future[Done] =
+    internalUpsertObject(persistenceId, revision, value, tag, changeEvent = Some(changeEvent))
+
+  private def internalUpsertObject(
+      persistenceId: String,
+      revision: Long,
+      value: A,
+      tag: String,
+      changeEvent: Option[Any]): Future[Done] = {
     val valueAnyRef = value.asInstanceOf[AnyRef]
     val serialized = serialization.serialize(valueAnyRef).get
     val serializer = serialization.findSerializerFor(valueAnyRef)
     val manifest = Serializers.manifestFor(serializer, valueAnyRef)
 
+    val tags = if (tag.isEmpty) Set.empty[String] else Set(tag)
     val serializedRow = SerializedStateRow(
       persistenceId,
       revision,
@@ -129,10 +176,58 @@ class R2dbcDurableStateStore[A](system: ExtendedActorSystem, config: Config, cfg
       Some(serialized),
       serializer.identifier,
       manifest,
-      if (tag.isEmpty) Set.empty else Set(tag))
+      tags)
 
-    stateDao.upsertState(serializedRow, value)
+    stateDao
+      .upsertState(serializedRow, value, changeEvent.map(serializeChangeEvent(persistenceId, revision, _, tags)))
+      .map { changeEventTimestamp =>
+        publishChangeEvent(persistenceId, revision, changeEvent, changeEventTimestamp, tags)
+        Done
+      }
   }
+
+  private def serializeChangeEvent(
+      persistenceId: String,
+      revision: Long,
+      changeEvent: Any,
+      tags: Set[String]): SerializedJournalRow = {
+    val serializedEvent = R2dbcJournal.serializeEvent(serialization, changeEvent.asInstanceOf[AnyRef])
+
+    // same as for the events written by R2dbcJournal
+    val timestamp =
+      if (!settings.useAppTimestamp) JournalDao.EmptyDbTimestamp
+      else if (settings.dialect == Dialect.H2) InstantFactory.nowStrictlyIncreasing()
+      else InstantFactory.now()
+
+    SerializedJournalRow(
+      persistenceExt.sliceForPersistenceId(persistenceId),
+      PersistenceId.extractEntityType(persistenceId),
+      persistenceId,
+      revision,
+      timestamp,
+      JournalDao.EmptyDbTimestamp,
+      Some(serializedEvent.bytes),
+      serializedEvent.serializerId,
+      serializedEvent.serializerManifest,
+      changeEventWriterUuid,
+      tags,
+      metadata = None)
+  }
+
+  private def publishChangeEvent(
+      persistenceId: String,
+      revision: Long,
+      changeEvent: Option[Any],
+      changeEventTimestamp: Option[Instant],
+      tags: Set[String]): Unit =
+    for {
+      timestamp <- changeEventTimestamp
+      event <- changeEvent
+      p <- pubSub
+    } {
+      val payload = if (tags.isEmpty) event else Tagged(event, tags)
+      p.publish(PersistentRepr(payload, revision, persistenceId, writerUuid = changeEventWriterUuid), timestamp)
+    }
 
   @deprecated(message = "Use the deleteObject overload with revision instead.", since = "1.0.0")
   override def deleteObject(persistenceId: String): Future[Done] =
@@ -147,9 +242,37 @@ class R2dbcDurableStateStore[A](system: ExtendedActorSystem, config: Config, cfg
    * If the given revision is `0` it will fully delete the value and revision from the database without any optimistic
    * locking check. Next call to [[getObject]] will then return revision 0 and no value.
    */
-  override def deleteObject(persistenceId: String, revision: Long): Future[Done] = {
-    stateDao.deleteState(persistenceId, revision)
-  }
+  override def deleteObject(persistenceId: String, revision: Long): Future[Done] =
+    internalDeleteObject(persistenceId, revision, changeEvent = None)
+
+  /**
+   * Delete the value, which will fail with `IllegalStateException` if the existing stored `revision` + 1 isn't equal to
+   * the given `revision`. This optimistic locking check can be disabled with configuration `assert-single-writer`. The
+   * stored revision for the persistenceId is updated and next call to [[getObject]] will return the revision, but with
+   * no value.
+   *
+   * The `changeEvent` is written to the event journal in the same transaction as the Durable State delete. Same
+   * `persistenceId` is used in the journal and the `revision` is used as `sequenceNr`.
+   *
+   * If the given revision is `0` it will fully delete the value and revision from the database without any optimistic
+   * locking check. Next call to [[getObject]] will then return revision 0 and no value. The `changeEvent` is not
+   * written in that case.
+   *
+   * @since 2.0.0
+   */
+  override def deleteObject(persistenceId: String, revision: Long, changeEvent: Any): Future[Done] =
+    internalDeleteObject(persistenceId, revision, changeEvent = Some(changeEvent))
+
+  private def internalDeleteObject(persistenceId: String, revision: Long, changeEvent: Option[Any]): Future[Done] =
+    stateDao
+      .deleteState(
+        persistenceId,
+        revision,
+        changeEvent.map(serializeChangeEvent(persistenceId, revision, _, tags = Set.empty)))
+      .map { changeEventTimestamp =>
+        publishChangeEvent(persistenceId, revision, changeEvent, changeEventTimestamp, tags = Set.empty)
+        Done
+      }
 
   override def sliceForPersistenceId(persistenceId: String): Int =
     persistenceExt.sliceForPersistenceId(persistenceId)

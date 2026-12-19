@@ -30,7 +30,7 @@ import pekko.persistence.query.Offset
 import pekko.persistence.query.javadsl.DurableStateStorePagedPersistenceIdsQuery
 import pekko.persistence.query.typed.javadsl.DurableStateStoreBySliceQuery
 import pekko.persistence.r2dbc.state.scaladsl.{ R2dbcDurableStateStore => ScalaR2dbcDurableStateStore }
-import pekko.persistence.state.javadsl.DurableStateUpdateStore
+import pekko.persistence.state.javadsl.DurableStateUpdateWithChangeEventStore
 import pekko.persistence.state.javadsl.GetObjectResult
 import pekko.stream.javadsl.Source
 
@@ -44,7 +44,7 @@ object R2dbcDurableStateStore {
  */
 class R2dbcDurableStateStore[A] @InternalApi() (scalaStore: ScalaR2dbcDurableStateStore[A])(
     implicit ec: ExecutionContext)
-    extends DurableStateUpdateStore[A]
+    extends DurableStateUpdateWithChangeEventStore[A]
     with DurableStateStoreBySliceQuery[A]
     with DurableStateStorePagedPersistenceIdsQuery[A] {
 
@@ -57,11 +57,35 @@ class R2dbcDurableStateStore[A] @InternalApi() (scalaStore: ScalaR2dbcDurableSta
   override def upsertObject(persistenceId: String, revision: Long, value: A, tag: String): CompletionStage[Done] =
     scalaStore.upsertObject(persistenceId, revision, value, tag).asJava
 
+  /**
+   * The `changeEvent` is written to the event journal in the same transaction as the Durable State upsert. Same
+   * `persistenceId` is used in the journal and the `revision` is used as `sequenceNr`.
+   *
+   * @since 2.0.0
+   */
+  override def upsertObject(
+      persistenceId: String,
+      revision: Long,
+      value: A,
+      tag: String,
+      changeEvent: Any): CompletionStage[Done] =
+    scalaStore.upsertObject(persistenceId, revision, value, tag, changeEvent).asJava
+
   override def deleteObject(persistenceId: String): CompletionStage[Done] =
     scalaStore.deleteObject(persistenceId, revision = 0).asJava
 
   override def deleteObject(persistenceId: String, revision: Long): CompletionStage[Done] =
     scalaStore.deleteObject(persistenceId, revision).asJava
+
+  /**
+   * The `changeEvent` is written to the event journal in the same transaction as the Durable State delete. Same
+   * `persistenceId` is used in the journal and the `revision` is used as `sequenceNr`. The `changeEvent` is not written
+   * if the given revision is `0`, which fully deletes the value and revision.
+   *
+   * @since 2.0.0
+   */
+  override def deleteObject(persistenceId: String, revision: Long, changeEvent: Any): CompletionStage[Done] =
+    scalaStore.deleteObject(persistenceId, revision, changeEvent).asJava
 
   override def currentChangesBySlices(
       entityType: String,

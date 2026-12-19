@@ -97,6 +97,26 @@ private[r2dbc] object JournalDao {
     }
   }
 
+  /**
+   * Without creating the tables for H2. Used directly when events are only written with the connection of another DAO,
+   * see `writeEventInTx`.
+   */
+  def create(
+      settings: JournalSettings,
+      connectionFactory: ConnectionFactory,
+      closeCallsExceeding: Option[FiniteDuration])(
+      implicit system: ActorSystem[?], ec: ExecutionContext): JournalDao =
+    settings.dialect match {
+      case Dialect.Postgres | Dialect.Yugabyte =>
+        new JournalDao(settings, connectionFactory, closeCallsExceeding)
+      case Dialect.MySQL | Dialect.MariaDB =>
+        new MySQLJournalDao(settings, connectionFactory, closeCallsExceeding)
+      case Dialect.Oracle =>
+        new OracleJournalDao(settings, connectionFactory, closeCallsExceeding)
+      case Dialect.H2 =>
+        new H2JournalDao(settings, connectionFactory, closeCallsExceeding)
+    }
+
   def fromConfig(
       settings: JournalSettings,
       config: Config
@@ -107,12 +127,6 @@ private[r2dbc] object JournalDao {
       ConnectionFactoryProvider(system).connectionFactoryFor(settings.useConnectionFactory, config)
     val closeCallsExceeding = ConnectionFactorySettings.closeCallsExceeding(connectionFactoryConfig)
     settings.dialect match {
-      case Dialect.Postgres | Dialect.Yugabyte =>
-        new JournalDao(settings, connectionFactory, closeCallsExceeding)
-      case Dialect.MySQL | Dialect.MariaDB =>
-        new MySQLJournalDao(settings, connectionFactory, closeCallsExceeding)
-      case Dialect.Oracle =>
-        new OracleJournalDao(settings, connectionFactory, closeCallsExceeding)
       case Dialect.H2 =>
         val tablesConnectionFactory = H2Connections.creatingTables(
           connectionFactory,
@@ -121,9 +135,11 @@ private[r2dbc] object JournalDao {
             H2Connections.schemaDdl(settings.schema) ++
             H2Connections.journalTableDdl(settings.journalTableWithSchema, createSliceIndexes) ++
             H2Connections.additionalInit(settings.config))
-        new H2JournalDao(settings, tablesConnectionFactory, closeCallsExceeding)(
-          H2Connections.executionContext(system, connectionFactoryConfig),
-          system)
+        create(settings, tablesConnectionFactory, closeCallsExceeding)(
+          system,
+          H2Connections.executionContext(system, connectionFactoryConfig))
+      case _ =>
+        create(settings, connectionFactory, closeCallsExceeding)
     }
   }
 }
@@ -243,64 +259,6 @@ private[r2dbc] class JournalDao(val settings: JournalSettings, connectionFactory
     // The MigrationTool defines the dbTimestamp to preserve the original event timestamp
     val useTimestampFromDb = events.head.dbTimestamp == Instant.EPOCH
 
-    def bind(stmt: Statement, write: SerializedJournalRow): Statement = {
-      val payload = write.payload.get
-      // The built-in filtered marker has no bytes and is decoded from the manifest alone.
-      // JSON needs a value in the payload column, but keep that serializer id and manifest unchanged.
-      val payloadToBind =
-        if (payload.length == 0 && (journalPayloadCodec eq PayloadCodec.JsonCodec) &&
-          builtInFilteredPayloadKey.exists { case (id, manifest) =>
-            id == write.serId && manifest == write.serManifest
-          })
-          journalPayloadCodec.nonePayload
-        else payload
-
-      stmt
-        .bind(0, write.slice)
-        .bind(1, write.entityType)
-        .bind(2, write.persistenceId)
-        .bind(3, write.seqNr)
-        .bind(4, write.writerUuid)
-        .bind(5, "") // FIXME event adapter
-        .bind(6, write.serId)
-        .bind(7, write.serManifest)
-        .bindPayload(8, payloadToBind)
-
-      bindTagsForWrite(stmt, write.tags, 9)
-
-      // optional metadata
-      write.metadata match {
-        case Some(m) =>
-          stmt
-            .bind(10, m.serId)
-            .bind(11, m.serManifest)
-            .bind(12, m.payload)
-        case None =>
-          stmt
-            .bindNull(10, classOf[Integer])
-            .bindNull(11, classOf[String])
-            .bindNull(12, classOf[Array[Byte]])
-      }
-
-      if (useTimestampFromDb) {
-        if (!settings.dbTimestampMonotonicIncreasing)
-          stmt
-            .bind(13, write.persistenceId)
-            .bind(14, previousSeqNr)
-      } else {
-        if (settings.dbTimestampMonotonicIncreasing)
-          stmt
-            .bind(13, write.dbTimestamp)
-        else
-          stmt
-            .bind(13, write.dbTimestamp)
-            .bind(14, write.persistenceId)
-            .bind(15, previousSeqNr)
-      }
-
-      stmt
-    }
-
     val insertSql =
       if (useTimestampFromDb) insertEventWithTransactionTimestampSql
       else insertEventWithParameterTimestampSql
@@ -308,7 +266,8 @@ private[r2dbc] class JournalDao(val settings: JournalSettings, connectionFactory
     val totalEvents = events.size
     if (totalEvents == 1) {
       val result = r2dbcExecutor.updateOneReturning(s"insert [$persistenceId]")(
-        connection => bind(connection.createStatement(insertSql), events.head),
+        connection =>
+          bindInsertStatement(connection.createStatement(insertSql), events.head, useTimestampFromDb, previousSeqNr),
         row => row.get(0, classOf[Instant]))
       if (log.isDebugEnabled())
         result.foreach { _ =>
@@ -326,7 +285,7 @@ private[r2dbc] class JournalDao(val settings: JournalSettings, connectionFactory
             if (idx != 0) {
               stmt.add()
             }
-            bind(stmt, write)
+            bindInsertStatement(stmt, write, useTimestampFromDb, previousSeqNr)
           },
         row => row.get(0, classOf[Instant]))
       if (log.isDebugEnabled())
@@ -339,6 +298,89 @@ private[r2dbc] class JournalDao(val settings: JournalSettings, connectionFactory
         result.map(_ => events.head.dbTimestamp)(ExecutionContext.parasitic)
       }
     }
+  }
+
+  /**
+   * Write a single event with the given connection, as part of the transaction of the caller. Used for the change
+   * events of Durable State.
+   */
+  def writeEventInTx(event: SerializedJournalRow, connection: Connection): Future[Instant] = {
+    val useTimestampFromDb = event.dbTimestamp == Instant.EPOCH
+    val insertSql =
+      if (useTimestampFromDb) insertEventWithTransactionTimestampSql
+      else insertEventWithParameterTimestampSql
+
+    val stmt =
+      bindInsertStatement(connection.createStatement(insertSql), event, useTimestampFromDb, event.seqNr - 1)
+    val result = R2dbcExecutor.updateOneReturningInTx(stmt, row => row.get(0, classOf[Instant]))
+    if (log.isDebugEnabled())
+      result.foreach { _ =>
+        log.debug("Wrote [1] event for persistenceId [{}]", event.persistenceId)
+      }
+    if (useTimestampFromDb) result
+    else result.map(_ => event.dbTimestamp)(ExecutionContext.parasitic)
+  }
+
+  private def bindInsertStatement(
+      stmt: Statement,
+      write: SerializedJournalRow,
+      useTimestampFromDb: Boolean,
+      previousSeqNr: Long): Statement = {
+    val payload = write.payload.get
+    // The built-in filtered marker has no bytes and is decoded from the manifest alone.
+    // JSON needs a value in the payload column, but keep that serializer id and manifest unchanged.
+    val payloadToBind =
+      if (payload.length == 0 && (journalPayloadCodec eq PayloadCodec.JsonCodec) &&
+        builtInFilteredPayloadKey.exists { case (id, manifest) =>
+          id == write.serId && manifest == write.serManifest
+        })
+        journalPayloadCodec.nonePayload
+      else payload
+
+    stmt
+      .bind(0, write.slice)
+      .bind(1, write.entityType)
+      .bind(2, write.persistenceId)
+      .bind(3, write.seqNr)
+      .bind(4, write.writerUuid)
+      .bind(5, "") // FIXME event adapter
+      .bind(6, write.serId)
+      .bind(7, write.serManifest)
+      .bindPayload(8, payloadToBind)
+
+    bindTagsForWrite(stmt, write.tags, 9)
+
+    // optional metadata
+    write.metadata match {
+      case Some(m) =>
+        stmt
+          .bind(10, m.serId)
+          .bind(11, m.serManifest)
+          .bind(12, m.payload)
+      case None =>
+        stmt
+          .bindNull(10, classOf[Integer])
+          .bindNull(11, classOf[String])
+          .bindNull(12, classOf[Array[Byte]])
+    }
+
+    if (useTimestampFromDb) {
+      if (!settings.dbTimestampMonotonicIncreasing)
+        stmt
+          .bind(13, write.persistenceId)
+          .bind(14, previousSeqNr)
+    } else {
+      if (settings.dbTimestampMonotonicIncreasing)
+        stmt
+          .bind(13, write.dbTimestamp)
+      else
+        stmt
+          .bind(13, write.dbTimestamp)
+          .bind(14, write.persistenceId)
+          .bind(15, previousSeqNr)
+    }
+
+    stmt
   }
 
   def deleteMessagesTo(persistenceId: String, toSequenceNr: Long): Future[Unit] = {

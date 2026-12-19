@@ -69,6 +69,13 @@ import org.slf4j.Logger
       result.getRowsUpdated.asFuture().map(_.longValue())(ExecutionContext.parasitic)
     }
 
+  def updateOneReturningInTx[A](stmt: Statement, mapRow: Row => A)(implicit ec: ExecutionContext): Future[A] =
+    stmt.execute().asFuture().flatMap { result =>
+      Mono
+        .from[A](result.map((row, _) => mapRow(row)))
+        .asFuture()
+    }
+
   def updateBatchInTx(stmt: Statement)(implicit ec: ExecutionContext): Future[Long] = {
     val sum: BiFunction[Long, java.lang.Long, Long] = (total, rows) => total + rows.longValue()
     Flux
@@ -217,12 +224,7 @@ class R2dbcExecutor(
   def updateOneReturning[A](
       logPrefix: String)(statementFactory: Connection => Statement, mapRow: Row => A): Future[A] = {
     withAutoCommitConnection(logPrefix) { connection =>
-      val stmt = statementFactory(connection)
-      stmt.execute().asFuture().flatMap { result =>
-        Mono
-          .from[A](result.map((row, _) => mapRow(row)))
-          .asFuture()
-      }
+      updateOneReturningInTx(statementFactory(connection), mapRow)
     }
   }
 

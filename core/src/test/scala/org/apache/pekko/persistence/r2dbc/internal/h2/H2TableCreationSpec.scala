@@ -132,7 +132,7 @@ class H2TableCreationSpec
       indexes(path, config, "SNAPSHOT") should contain("SNAPSHOT_SLICE_IDX")
     }
 
-    "create the durable state table and the custom tables of the plugin" in {
+    "create the durable state table, the custom tables and the journal table for change events of the plugin" in {
       val path = "h2-tables-state"
       val config = pluginConfig(
         path,
@@ -140,11 +140,12 @@ class H2TableCreationSpec
         """
           table = "other_state"
           custom-table { "CustomEntity" = "custom_state" }
+          journal-table = "other_journal"
           """)
       val dao = DurableStateDao.fromConfig(StateSettings(config), config)(system, system.executionContext)
       dao.upsertState(stateRow("Entity|p-1"), "s").futureValue
       dao.upsertState(stateRow("CustomEntity|p-1"), "s").futureValue
-      (tables(path, config, "PUBLIC") should contain).allOf("OTHER_STATE", "CUSTOM_STATE")
+      (tables(path, config, "PUBLIC") should contain).allOf("OTHER_STATE", "CUSTOM_STATE", "OTHER_JOURNAL")
     }
 
     "create the schema of the plugin" in {

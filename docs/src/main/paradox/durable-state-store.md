@@ -177,3 +177,25 @@ invoked with the next change for that entity until after the returned @scala[`Fu
 For PostgreSQL, an alternative to defining additional columns or change handlers can be to store the state as JSON
 as described in @ref:[PostgreSQL JSON](postgres_json.md). Then you can add [secondary jsonb indexes](https://www.postgresql.org/docs/current/datatype-json.html#JSON-INDEXING)
 on the payload content for queries.
+
+## Change events
+
+With a `ChangeEventHandler` in the `DurableStateBehavior` an event that describes each change can be stored, in addition
+to the latest state, see @extref:[Change events in the Pekko documentation](pekko:typed/durable-state/persistence.html#change-events).
+The change events are useful for Projections, which would otherwise only see the latest state and not each change.
+
+The change event is written to the `event_journal` table in the same transaction as the Durable State upsert or delete.
+The same persistence id is used in the journal and the revision is used as sequence number. The change events can be
+consumed with the @ref:[`eventsBySlices` queries](query.md#eventsbyslices), in the same way as events from
+`EventSourcedBehavior`, and they are also published to running queries when `journal.publish-events` is enabled.
+
+The `event_journal` table must be in the same database and schema as the `durable_state` table. The table name, the
+payload column type and publishing of the events are by default the same as for the journal plugin, and can be
+configured with `journal-table`, `journal-payload-column-type` and `journal-publish-events` in the
+@ref:[durable state configuration](#reference-configuration).
+
+Change events are kept when the state is deleted, and can be removed with the
+@ref:[EventSourcedCleanup tool](cleanup.md#event-sourced-cleanup-tool). If the state is deleted with
+`resetRevisionNumber`, the revision starts from 1 again. Then you must also delete the events of that persistence id,
+because storing new change events would fail with the sequence numbers that are already in the journal. A change event
+is not stored for such a hard delete.
