@@ -160,6 +160,9 @@ of the Durable State change.
 One change is processed at a time. It will not be invoked with the next change until after the `process` method returns
 and the returned @scala[`Future`]@java[`CompletionStage`] is completed.
 
+The `ChangeHandler` is not invoked if the Durable State was not changed, for example when an upsert or delete is
+rejected because of an unexpected revision.
+
 @@@ note { title="Concurrency semantics" }
 
 The `ChangeHandler` should be implemented as a stateless function without mutable state because the same
