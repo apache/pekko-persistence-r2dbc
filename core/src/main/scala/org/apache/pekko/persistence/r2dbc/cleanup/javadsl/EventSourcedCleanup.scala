@@ -91,6 +91,8 @@ final class EventSourcedCleanup private (delegate: s.EventSourcedCleanup) {
    * number after events have been deleted with `resetSequenceNumber = false`.
    *
    * All matching events are deleted in a single statement, `events-journal-delete-batch-size` is not used.
+   * A very large delete can therefore exceed the `close-calls-exceeding` timeout. To remove a large backlog, call this
+   * several times and advance the `timestamp` in smaller steps.
    *
    * @param persistenceId
    *   the persistence id to delete for
@@ -112,6 +114,8 @@ final class EventSourcedCleanup private (delegate: s.EventSourcedCleanup) {
    * number after events have been deleted with `resetSequenceNumber = false`.
    *
    * All matching events are deleted in a single statement, `events-journal-delete-batch-size` is not used.
+   * A very large delete can therefore exceed the `close-calls-exceeding` timeout. To remove a large backlog, call this
+   * several times and advance the `timestamp` in smaller steps.
    *
    * @param entityType
    *   the entity type to delete for

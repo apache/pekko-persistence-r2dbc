@@ -206,9 +206,12 @@ private[r2dbc] class JournalDao(val settings: JournalSettings, connectionFactory
     DELETE FROM $journalTable
     WHERE persistence_id = ? AND db_timestamp < ?"""
 
-  private val deleteEventsBySliceBeforeTimestampSql = sql"""
+  protected def entityTypeCondition: String = "entity_type = ?"
+
+  // lazy because a dialect can override entityTypeCondition
+  private lazy val deleteEventsBySliceBeforeTimestampSql = sql"""
     DELETE FROM $journalTable
-    WHERE slice = ? AND entity_type = ? AND db_timestamp < ?"""
+    WHERE slice = ? AND $entityTypeCondition AND db_timestamp < ?"""
 
   private val selectLowestSequenceNrSql = sql"""
     SELECT MIN(seq_nr) from $journalTable WHERE persistence_id = ?"""

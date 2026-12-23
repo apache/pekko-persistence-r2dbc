@@ -232,6 +232,29 @@ class OracleDialectSpec
       queryDao.loadEvent(persistenceId, 1L).futureValue.map(_.entityType) shouldBe Some("")
     }
 
+    "delete events before a timestamp with an empty entity type" in {
+      val persistenceId = nextPidWithoutEntityType()
+      val s = slice(persistenceId)
+      val otherPersistenceId = PersistenceId(nextEntityType(), "p1").id
+      val timestamp = InstantFactory.now()
+
+      def row(pid: String, seqNr: Long, dbTimestamp: Instant): SerializedJournalRow =
+        journalRow(pid, seqNr, Array[Byte](1), None).copy(slice = s, dbTimestamp = dbTimestamp)
+      def seqNrs(pid: String): Seq[Long] =
+        queryDao.eventsByPersistenceId(pid, 0L, Long.MaxValue).runWith(Sink.seq).futureValue.map(_.seqNr)
+
+      journalDao
+        .writeEvents(Seq(row(persistenceId, 1L, timestamp.minusSeconds(1)), row(persistenceId, 2L, timestamp)))
+        .futureValue
+      // in the same slice, but with an entity type
+      journalDao.writeEvents(Seq(row(otherPersistenceId, 1L, timestamp.minusSeconds(1)))).futureValue
+
+      journalDao.deleteEventsBefore("", s, timestamp).futureValue
+
+      seqNrs(persistenceId) shouldBe Seq(2L)
+      seqNrs(otherPersistenceId) shouldBe Seq(1L)
+    }
+
     "read event and snapshot metadata with an empty payload, which Oracle stores as NULL" in {
       val persistenceId = nextPid(nextEntityType())
       journalDao
