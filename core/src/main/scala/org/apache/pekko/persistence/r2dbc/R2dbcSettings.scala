@@ -295,7 +295,8 @@ trait UseAppTimestamp {
   def config: Config
 
   /**
-   * INTERNAL API FIXME remove when https://github.com/yugabyte/yugabyte-db/issues/10995 has been resolved
+   * INTERNAL API: generate timestamps in the application instead of in the database. Required by the H2, MySQL,
+   * MariaDB and Oracle dialects and by the batched journal.
    */
   @InternalApi private[pekko] val useAppTimestamp: Boolean = config.getBoolean("use-app-timestamp")
 }
