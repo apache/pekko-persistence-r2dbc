@@ -92,6 +92,20 @@ class DurableStateStoreSpec
         s"Insert failed: durable state for persistence id [${persistenceId.id}] already exists")
     }
 
+    "detect and reject insert when the state has been updated" in {
+      val persistenceId = PersistenceId(nextEntityType(), "id-to-be-inserted-after-update").id
+      store.upsertObject(persistenceId, revision = 1L, "a1", unusedTag).futureValue
+      store.upsertObject(persistenceId, revision = 2L, "a2", unusedTag).futureValue
+
+      // simulate an insert and a delete by a different node that didn't see the state
+      store.upsertObject(persistenceId, revision = 1L, "b1", unusedTag).failed.futureValue.getMessage should include(
+        s"Insert failed: durable state for persistence id [$persistenceId] already exists")
+      store.deleteObject(persistenceId, revision = 1L).failed.futureValue.getMessage should include(
+        s"Insert delete marker with revision 1 failed: durable state for persistence id [$persistenceId] already exists")
+
+      store.getObject(persistenceId).futureValue should be(GetObjectResult(Some("a2"), 2L))
+    }
+
     "detect and reject concurrent updates" in {
       if (!stateSettings.durableStateAssertSingleWriter)
         pending

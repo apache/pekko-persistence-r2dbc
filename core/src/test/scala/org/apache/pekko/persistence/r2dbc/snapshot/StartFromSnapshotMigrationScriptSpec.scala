@@ -61,7 +61,7 @@ object StartFromSnapshotMigrationScriptSpec {
 }
 
 /**
- * Runs the migration script in `ddl-scripts/migration` of the dialect on a snapshot table without the db_timestamp and
+ * Runs the migration script in `ddl-scripts/migration/2.0` of the dialect on a snapshot table without the db_timestamp and
  * tags columns, and verifies that the queries that start from snapshots emit the migrated snapshots.
  */
 class StartFromSnapshotMigrationScriptSpec
@@ -121,7 +121,9 @@ class StartFromSnapshotMigrationScriptSpec
   private def scriptFile(fileName: String): Path = {
     // the working directory is the root project in sbt, but can be the module directory in an IDE
     val candidates =
-      List(Paths.get("ddl-scripts", "migration", fileName), Paths.get("..", "ddl-scripts", "migration", fileName))
+      List(
+        Paths.get("ddl-scripts", "migration", "2.0", fileName),
+        Paths.get("..", "ddl-scripts", "migration", "2.0", fileName))
     candidates.find(Files.exists(_)).getOrElse(fail(s"Migration script [$fileName] not found"))
   }
 

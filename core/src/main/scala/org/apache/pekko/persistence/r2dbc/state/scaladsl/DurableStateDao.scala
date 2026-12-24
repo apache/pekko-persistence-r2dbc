@@ -205,6 +205,11 @@ private[r2dbc] class DurableStateDao(settings: StateSettings, connectionFactory:
     }
   }
 
+  private def selectRevisionSql(entityType: String): String = {
+    val table = settings.getDurableStateTableWithSchema(entityType)
+    sql"SELECT revision FROM $table WHERE persistence_id = ?"
+  }
+
   private def insertStateSql(
       entityType: String,
       additionalBindings: IndexedSeq[EvaluatedAdditionalColumnBindings]): String = {
@@ -382,6 +387,21 @@ private[r2dbc] class DurableStateDao(settings: StateSettings, connectionFactory:
       Some(rowPayload)
   }
 
+  /**
+   * Revision 1 is inserted, and must be rejected if there already is a row for the persistence id. The primary key only
+   * does that for any existing revision if it is `persistence_id`. In tables that were created before 2.0.0 it is
+   * `persistence_id, revision`, and the insert of a stale writer would add a second row if the state has been updated.
+   */
+  private def rejectIfExists(entityType: String, persistenceId: String, message: => String): Future[Done] =
+    r2dbcExecutor
+      .selectOne(s"select revision [$persistenceId]")(
+        _.createStatement(selectRevisionSql(entityType)).bind(0, persistenceId),
+        row => row.get[java.lang.Long]("revision", classOf[java.lang.Long]))
+      .flatMap {
+        case None    => FutureDone
+        case Some(_) => Future.failed(new IllegalStateException(message))
+      }
+
   def upsertState(state: SerializedStateRow, value: Any): Future[Done] = {
     require(state.revision > 0)
 
@@ -436,14 +456,15 @@ private[r2dbc] class DurableStateDao(settings: StateSettings, connectionFactory:
           bindAdditionalColumns(stmt, additionalBindings)
         }
 
+        def alreadyExists =
+          s"Insert failed: durable state for persistence id [${state.persistenceId}] already exists"
+
         def recoverDataIntegrityViolation[A](f: Future[A]): Future[A] =
           f.recoverWith { case _: R2dbcDataIntegrityViolationException =>
-            Future.failed(
-              new IllegalStateException(
-                s"Insert failed: durable state for persistence id [${state.persistenceId}] already exists"))
+            Future.failed(new IllegalStateException(alreadyExists))
           }
 
-        changeHandlers.get(entityType) match {
+        def insert(): Future[Long] = changeHandlers.get(entityType) match {
           case None =>
             recoverDataIntegrityViolation(r2dbcExecutor.updateOne(s"insert [${state.persistenceId}]")(insertStatement))
           case Some(handler) =>
@@ -454,6 +475,8 @@ private[r2dbc] class DurableStateDao(settings: StateSettings, connectionFactory:
               } yield updatedRows
             }
         }
+
+        rejectIfExists(entityType, state.persistenceId, alreadyExists).flatMap(_ => insert())
       } else {
         val previousRevision = state.revision - 1
 
@@ -561,24 +584,28 @@ private[r2dbc] class DurableStateDao(settings: StateSettings, connectionFactory:
             bindTagsForWrite(stmt, Set.empty, 7)
           }
 
+          def alreadyExists =
+            s"Insert delete marker with revision 1 failed: durable state for persistence id [$persistenceId] already exists"
+
           def recoverDataIntegrityViolation[A](f: Future[A]): Future[A] =
             f.recoverWith { case _: R2dbcDataIntegrityViolationException =>
-              Future.failed(new IllegalStateException(
-                s"Insert delete marker with revision 1 failed: durable state for persistence id [$persistenceId] already exists"))
+              Future.failed(new IllegalStateException(alreadyExists))
             }
 
           val changeHandler = changeHandlers.get(entityType)
           val changeHandlerHint = changeHandler.map(_ => " with change handler").getOrElse("")
 
-          r2dbcExecutor.withConnection(s"insert delete marker [$persistenceId]$changeHandlerHint") { connection =>
-            for {
-              updatedRows <- recoverDataIntegrityViolation(
-                R2dbcExecutor.updateOneInTx(insertDeleteMarkerStatement(connection)))
-              _ <- changeHandler match {
-                case None          => FutureDone
-                case Some(handler) => if (updatedRows == 1) processChange(handler, connection, change) else FutureDone
-              }
-            } yield updatedRows
+          rejectIfExists(entityType, persistenceId, alreadyExists).flatMap { _ =>
+            r2dbcExecutor.withConnection(s"insert delete marker [$persistenceId]$changeHandlerHint") { connection =>
+              for {
+                updatedRows <- recoverDataIntegrityViolation(
+                  R2dbcExecutor.updateOneInTx(insertDeleteMarkerStatement(connection)))
+                _ <- changeHandler match {
+                  case None          => FutureDone
+                  case Some(handler) => if (updatedRows == 1) processChange(handler, connection, change) else FutureDone
+                }
+              } yield updatedRows
+            }
           }
 
         } else {
