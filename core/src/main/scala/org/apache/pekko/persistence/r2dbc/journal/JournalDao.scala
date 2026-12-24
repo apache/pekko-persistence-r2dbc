@@ -202,6 +202,17 @@ private[r2dbc] class JournalDao(val settings: JournalSettings, connectionFactory
     DELETE FROM $journalTable
     WHERE persistence_id = ? AND seq_nr >= ? AND seq_nr <= ?"""
 
+  private val deleteEventsByPersistenceIdBeforeTimestampSql = sql"""
+    DELETE FROM $journalTable
+    WHERE persistence_id = ? AND db_timestamp < ?"""
+
+  protected def entityTypeCondition: String = "entity_type = ?"
+
+  // lazy because a dialect can override entityTypeCondition
+  private lazy val deleteEventsBySliceBeforeTimestampSql = sql"""
+    DELETE FROM $journalTable
+    WHERE slice = ? AND $entityTypeCondition AND db_timestamp < ?"""
+
   private val selectLowestSequenceNrSql = sql"""
     SELECT MIN(seq_nr) from $journalTable WHERE persistence_id = ?"""
 
@@ -487,5 +498,39 @@ private[r2dbc] class JournalDao(val settings: JournalSettings, connectionFactory
       _ <- deleteInBatches(fromSeqNr, toSeqNr)
     } yield ()
   }
+
+  def deleteEventsBefore(persistenceId: String, timestamp: Instant): Future[Unit] =
+    r2dbcExecutor
+      .updateOne(s"delete [$persistenceId]") { connection =>
+        connection
+          .createStatement(deleteEventsByPersistenceIdBeforeTimestampSql)
+          .bind(0, persistenceId)
+          .bind(1, timestamp)
+      }
+      .map(deletedRows =>
+        if (log.isDebugEnabled)
+          log.debug(
+            "Deleted [{}] events for persistenceId [{}], before [{}]",
+            deletedRows: java.lang.Long,
+            persistenceId,
+            timestamp))(ExecutionContext.parasitic)
+
+  def deleteEventsBefore(entityType: String, slice: Int, timestamp: Instant): Future[Unit] =
+    r2dbcExecutor
+      .updateOne(s"delete [$entityType], slice [$slice]") { connection =>
+        connection
+          .createStatement(deleteEventsBySliceBeforeTimestampSql)
+          .bind(0, slice)
+          .bind(1, entityType)
+          .bind(2, timestamp)
+      }
+      .map(deletedRows =>
+        if (log.isDebugEnabled)
+          log.debug(
+            "Deleted [{}] events for entityType [{}], slice [{}], before [{}]",
+            deletedRows: java.lang.Long,
+            entityType,
+            slice: java.lang.Integer,
+            timestamp))(ExecutionContext.parasitic)
 
 }

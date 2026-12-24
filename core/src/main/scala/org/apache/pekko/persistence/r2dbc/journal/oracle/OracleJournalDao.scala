@@ -49,6 +49,8 @@ private[r2dbc] class OracleJournalDao(
   override lazy val timestampSql: String = OracleUtils.currentTimestampSql
   override lazy val statementTimestampSql: String = OracleUtils.currentTimestampSql
 
+  override protected def entityTypeCondition: String = OracleUtils.entityTypeCondition
+
   // tags are stored as a JSON array, like for MySQL
   override protected def bindTagsForWrite(stmt: Statement, tags: Set[String], index: Int): Statement =
     if (tags.isEmpty) stmt.bindNull(index, classOf[String])

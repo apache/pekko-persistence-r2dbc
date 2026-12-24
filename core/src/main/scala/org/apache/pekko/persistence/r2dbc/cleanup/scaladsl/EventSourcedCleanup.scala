@@ -13,6 +13,8 @@
 
 package org.apache.pekko.persistence.r2dbc.cleanup.scaladsl
 
+import java.time.Instant
+
 import scala.concurrent.Future
 import scala.util.Failure
 import scala.util.Success
@@ -123,6 +125,62 @@ final class EventSourcedCleanup(systemProvider: ClassicActorSystemProvider, conf
    */
   def deleteAllEvents(persistenceIds: Seq[String], resetSequenceNumber: Boolean): Future[Done] = {
     foreach(persistenceIds, "deleteAllEvents", pid => deleteAllEvents(pid, resetSequenceNumber))
+  }
+
+  /**
+   * Delete events before a timestamp for the given persistence id. Snapshots are not deleted.
+   *
+   * This can be useful when the events are only used by Projections and are not needed for recovery of the entity. The
+   * timestamp may correspond to the offset timestamp of the Projections, if events are not needed after all
+   * Projections have processed them.
+   *
+   * Be aware that if all events of a persistence id are removed, the sequence number will start from 1 again if an
+   * `EventSourcedBehavior` with the same persistence id is used again. That includes the marker that keeps the sequence
+   * number after events have been deleted with `resetSequenceNumber = false`.
+   *
+   * All matching events are deleted in a single statement, `events-journal-delete-batch-size` is not used.
+   * A very large delete can therefore exceed the `close-calls-exceeding` timeout. To remove a large backlog, call this
+   * several times and advance the `timestamp` in smaller steps.
+   *
+   * @param persistenceId
+   *   the persistence id to delete for
+   * @param timestamp
+   *   timestamp (exclusive) to delete up to
+   */
+  def deleteEventsBefore(persistenceId: String, timestamp: Instant): Future[Done] = {
+    log.debug("deleteEventsBefore persistenceId [{}], timestamp [{}]", persistenceId, timestamp)
+    journalDao.deleteEventsBefore(persistenceId, timestamp).map(_ => Done)
+  }
+
+  /**
+   * Delete events before a timestamp for the given entity type and slice. Snapshots are not deleted.
+   *
+   * This can be useful when the events are only used by Projections and are not needed for recovery of the entity. The
+   * timestamp may correspond to the offset timestamp of the Projections, if events are not needed after all
+   * Projections have processed them.
+   *
+   * Be aware that if all events of a persistence id are removed, the sequence number will start from 1 again if an
+   * `EventSourcedBehavior` with the same persistence id is used again. That includes the marker that keeps the sequence
+   * number after events have been deleted with `resetSequenceNumber = false`.
+   *
+   * All matching events are deleted in a single statement, `events-journal-delete-batch-size` is not used.
+   * A very large delete can therefore exceed the `close-calls-exceeding` timeout. To remove a large backlog, call this
+   * several times and advance the `timestamp` in smaller steps.
+   *
+   * @param entityType
+   *   the entity type to delete for
+   * @param slice
+   *   the slice to delete for
+   * @param timestamp
+   *   timestamp (exclusive) to delete up to
+   */
+  def deleteEventsBefore(entityType: String, slice: Int, timestamp: Instant): Future[Done] = {
+    log.debug(
+      "deleteEventsBefore entityType [{}], slice [{}], timestamp [{}]",
+      entityType,
+      slice: java.lang.Integer,
+      timestamp)
+    journalDao.deleteEventsBefore(entityType, slice, timestamp).map(_ => Done)
   }
 
   /**
