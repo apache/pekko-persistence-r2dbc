@@ -178,6 +178,20 @@ final class StateSettings(val config: Config) extends ConnectionSettings with Us
     val cfg = config.getConfig("change-handler")
     cfg.root.unwrapped.asScala.toMap.map { case (k, v) => k -> v.toString }
   }
+
+  /**
+   * INTERNAL API: settings for writing change events to the journal table. The change events are written with the
+   * connection of the durable state store, so everything but the journal specific settings is the same.
+   */
+  @InternalApi private[pekko] lazy val changeEventJournalSettings: JournalSettings =
+    JournalSettings(
+      ConfigFactory
+        .parseMap(
+          Map[String, Any](
+            "table" -> config.getString("journal-table"),
+            "payload-column-type" -> config.getString("journal-payload-column-type"),
+            "publish-events" -> config.getBoolean("journal-publish-events")).asJava)
+        .withFallback(config))
 }
 
 /**

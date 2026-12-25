@@ -111,6 +111,29 @@ class R2dbcSettingsSpec extends AnyWordSpec with TestSuite with Matchers {
       connectionFactorySettings.urlOption should not be defined
     }
 
+    "have settings for the change events of durable state" in {
+      val config = ConfigFactory.load(ConfigFactory.parseString("""
+        pekko.persistence.r2dbc.schema = s1
+        pekko.persistence.r2dbc.journal.table = j1
+        pekko.persistence.r2dbc.journal.publish-events = off
+        """))
+      // by default same as the journal plugin
+      val defaultSettings = StateSettings(config.getConfig("pekko.persistence.r2dbc.state")).changeEventJournalSettings
+      defaultSettings.journalTableWithSchema shouldBe "s1.j1"
+      defaultSettings.journalPublishEvents shouldBe false
+
+      val stateConfig = ConfigFactory
+        .parseString("""
+          journal-table = j2
+          journal-publish-events = on
+          """)
+        .withFallback(config.getConfig("pekko.persistence.r2dbc.state"))
+      val settings = StateSettings(stateConfig)
+      settings.changeEventJournalSettings.journalTableWithSchema shouldBe "s1.j2"
+      settings.changeEventJournalSettings.journalPublishEvents shouldBe true
+      settings.durableStateTableWithSchema shouldBe "s1.durable_state"
+    }
+
     "have backtracking progress when idle disabled by default" in {
       val config = ConfigFactory.load()
       QuerySettings(config.getConfig("pekko.persistence.r2dbc.query")).backtrackingProgressWhenIdle shouldBe false

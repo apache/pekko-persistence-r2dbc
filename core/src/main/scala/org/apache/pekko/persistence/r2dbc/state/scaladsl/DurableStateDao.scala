@@ -57,6 +57,8 @@ import pekko.persistence.r2dbc.internal.Sql
 import pekko.persistence.r2dbc.internal.Sql.DialectInterpolation
 import pekko.persistence.r2dbc.internal.h2.H2Connections
 import pekko.persistence.r2dbc.internal.mariadb.MariaDBConnections
+import pekko.persistence.r2dbc.journal.JournalDao
+import pekko.persistence.r2dbc.journal.JournalDao.SerializedJournalRow
 import pekko.persistence.r2dbc.session.scaladsl.R2dbcSession
 import pekko.persistence.r2dbc.state.ChangeHandlerException
 import pekko.persistence.r2dbc.state.scaladsl.AdditionalColumn
@@ -100,6 +102,7 @@ import com.typesafe.config.Config
       binding: AdditionalColumn.Binding[?])
 
   private val FutureDone: Future[Done] = Future.successful(Done)
+  private val FutureInstantNone: Future[Option[Instant]] = Future.successful(None)
 
   def fromConfig(
       settings: StateSettings,
@@ -127,6 +130,10 @@ import com.typesafe.config.Config
           createSliceIndexes =>
             H2Connections.schemaDdl(settings.schema) ++
             tables.flatMap(H2Connections.durableStateTableDdl(_, createSliceIndexes)) ++
+            // for the change events, the additional-init of the journal belongs to the journal plugin
+            H2Connections.journalTableDdl(
+              settings.changeEventJournalSettings.journalTableWithSchema,
+              createSliceIndexes) ++
             // after the tables, since it can change them, for example to add additional columns
             H2Connections.additionalInit(settings.config))
         new H2DurableStateDao(settings, tablesConnectionFactory, closeCallsExceeding)(
@@ -157,6 +164,10 @@ private[r2dbc] class DurableStateDao(settings: StateSettings, connectionFactory:
   private val persistenceExt = Persistence(system)
   private val r2dbcExecutor =
     new R2dbcExecutor(connectionFactory, log, settings.logDbCallsExceeding, closeCallsExceeding)(ec, system)
+
+  // used for change events, only with the connection of the state change
+  private lazy val journalDao: JournalDao =
+    JournalDao.create(settings.changeEventJournalSettings, connectionFactory, closeCallsExceeding)
 
   protected val stateTable = settings.durableStateTableWithSchema
   protected implicit val statePayloadCodec: PayloadCodec = settings.durableStatePayloadCodec
@@ -402,7 +413,47 @@ private[r2dbc] class DurableStateDao(settings: StateSettings, connectionFactory:
         case Some(_) => Future.failed(new IllegalStateException(message))
       }
 
-  def upsertState(state: SerializedStateRow, value: Any): Future[Done] = {
+  private def changeLogHint(entityType: String, changeEvent: Option[SerializedJournalRow]): String =
+    (if (changeEvent.isDefined) " with change event" else "") +
+    (if (changeHandlers.contains(entityType)) " with change handler" else "")
+
+  /**
+   * Write the change event and call the change handler, in the transaction of the given connection, if the state was
+   * changed.
+   *
+   * @return the timestamp of the change event, if any
+   */
+  private def writeChangeEventAndCallChangeHandler(
+      connection: Connection,
+      updatedRows: Long,
+      entityType: String,
+      change: => DurableStateChange[Any],
+      changeEvent: Option[SerializedJournalRow]): Future[Option[Instant]] = {
+    if (updatedRows == 1)
+      for {
+        changeEventTimestamp <- changeEvent match {
+          case Some(event) => journalDao.writeEventInTx(event, connection).map(Some(_))
+          case None        => FutureInstantNone
+        }
+        _ <- changeHandlers.get(entityType) match {
+          case Some(handler) => processChange(handler, connection, change)
+          case None          => FutureDone
+        }
+      } yield changeEventTimestamp
+    else
+      FutureInstantNone
+  }
+
+  /**
+   * @param changeEvent
+   *   written to the journal in the same transaction
+   * @return
+   *   the timestamp of the change event, if any
+   */
+  def upsertState(
+      state: SerializedStateRow,
+      value: Any,
+      changeEvent: Option[SerializedJournalRow] = None): Future[Option[Instant]] = {
     require(state.revision > 0)
 
     var bindIdx = 0
@@ -429,8 +480,9 @@ private[r2dbc] class DurableStateDao(settings: StateSettings, connectionFactory:
       new UpdatedDurableState[Any](state.persistenceId, state.revision, value, NoOffset, EmptyDbTimestamp.toEpochMilli)
 
     val entityType = PersistenceId.extractEntityType(state.persistenceId)
+    def changeHint = changeLogHint(entityType, changeEvent)
 
-    val result = {
+    val result: Future[(Long, Option[Instant])] = {
       val additionalBindings = additionalColumns.get(entityType) match {
         case None          => Vector.empty[EvaluatedAdditionalColumnBindings]
         case Some(columns) =>
@@ -464,17 +516,22 @@ private[r2dbc] class DurableStateDao(settings: StateSettings, connectionFactory:
             Future.failed(new IllegalStateException(alreadyExists))
           }
 
-        def insert(): Future[Long] = changeHandlers.get(entityType) match {
-          case None =>
+        def insert(): Future[(Long, Option[Instant])] =
+          if (changeEvent.isEmpty && !changeHandlers.contains(entityType))
             recoverDataIntegrityViolation(r2dbcExecutor.updateOne(s"insert [${state.persistenceId}]")(insertStatement))
-          case Some(handler) =>
-            r2dbcExecutor.withConnection(s"insert [${state.persistenceId}] with change handler") { connection =>
+              .map(_ -> None)(ExecutionContext.parasitic)
+          else
+            r2dbcExecutor.withConnection(s"insert [${state.persistenceId}]$changeHint") { connection =>
               for {
                 updatedRows <- recoverDataIntegrityViolation(R2dbcExecutor.updateOneInTx(insertStatement(connection)))
-                _ <- if (updatedRows == 1) processChange(handler, connection, change) else FutureDone
-              } yield updatedRows
+                changeEventTimestamp <- writeChangeEventAndCallChangeHandler(
+                  connection,
+                  updatedRows,
+                  entityType,
+                  change,
+                  changeEvent)
+              } yield (updatedRows, changeEventTimestamp)
             }
-        }
 
         rejectIfExists(entityType, state.persistenceId, alreadyExists).flatMap(_ => insert())
       } else {
@@ -511,27 +568,31 @@ private[r2dbc] class DurableStateDao(settings: StateSettings, connectionFactory:
           }
         }
 
-        changeHandlers.get(entityType) match {
-          case None =>
-            r2dbcExecutor.updateOne(s"update [${state.persistenceId}]")(updateStatement)
-          case Some(handler) =>
-            r2dbcExecutor.withConnection(s"update [${state.persistenceId}] with change handler") { connection =>
-              for {
-                updatedRows <- R2dbcExecutor.updateOneInTx(updateStatement(connection))
-                _ <- if (updatedRows == 1) processChange(handler, connection, change) else FutureDone
-              } yield updatedRows
-            }
-        }
+        if (changeEvent.isEmpty && !changeHandlers.contains(entityType))
+          r2dbcExecutor.updateOne(s"update [${state.persistenceId}]")(updateStatement)
+            .map(_ -> None)(ExecutionContext.parasitic)
+        else
+          r2dbcExecutor.withConnection(s"update [${state.persistenceId}]$changeHint") { connection =>
+            for {
+              updatedRows <- R2dbcExecutor.updateOneInTx(updateStatement(connection))
+              changeEventTimestamp <- writeChangeEventAndCallChangeHandler(
+                connection,
+                updatedRows,
+                entityType,
+                change,
+                changeEvent)
+            } yield (updatedRows, changeEventTimestamp)
+          }
       }
     }
 
-    result.map { updatedRows =>
+    result.map { case (updatedRows, changeEventTimestamp) =>
       if (updatedRows != 1)
         throw new IllegalStateException(
           s"Update failed: durable state for persistence id [${state.persistenceId}] could not be updated to revision [${state.revision}]")
       else {
         log.debug("Updated durable state for persistenceId [{}] to revision [{}]", state.persistenceId, state.revision)
-        Done
+        changeEventTimestamp
       }
     }
   }
@@ -558,11 +619,20 @@ private[r2dbc] class DurableStateDao(settings: StateSettings, connectionFactory:
     }
   }
 
-  def deleteState(persistenceId: String, revision: Long): Future[Done] = {
+  /**
+   * @param changeEvent
+   *   written to the journal in the same transaction, but not for a hard delete (revision 0)
+   * @return
+   *   the timestamp of the change event, if any
+   */
+  def deleteState(
+      persistenceId: String,
+      revision: Long,
+      changeEvent: Option[SerializedJournalRow] = None): Future[Option[Instant]] = {
     if (revision == 0) {
-      hardDeleteState(persistenceId).map(_ => Done)(ExecutionContext.parasitic)
+      hardDeleteState(persistenceId).map(_ => None)(ExecutionContext.parasitic)
     } else {
-      val result = {
+      val result: Future[(Long, Option[Instant])] = {
         val entityType = PersistenceId.extractEntityType(persistenceId)
         def change =
           new DeletedDurableState[Any](persistenceId, revision, NoOffset, EmptyDbTimestamp.toEpochMilli)
@@ -592,19 +662,19 @@ private[r2dbc] class DurableStateDao(settings: StateSettings, connectionFactory:
               Future.failed(new IllegalStateException(alreadyExists))
             }
 
-          val changeHandler = changeHandlers.get(entityType)
-          val changeHandlerHint = changeHandler.map(_ => " with change handler").getOrElse("")
-
           rejectIfExists(entityType, persistenceId, alreadyExists).flatMap { _ =>
-            r2dbcExecutor.withConnection(s"insert delete marker [$persistenceId]$changeHandlerHint") { connection =>
+            r2dbcExecutor.withConnection(
+              s"insert delete marker [$persistenceId]${changeLogHint(entityType, changeEvent)}") { connection =>
               for {
                 updatedRows <- recoverDataIntegrityViolation(
                   R2dbcExecutor.updateOneInTx(insertDeleteMarkerStatement(connection)))
-                _ <- changeHandler match {
-                  case None          => FutureDone
-                  case Some(handler) => if (updatedRows == 1) processChange(handler, connection, change) else FutureDone
-                }
-              } yield updatedRows
+                changeEventTimestamp <- writeChangeEventAndCallChangeHandler(
+                  connection,
+                  updatedRows,
+                  entityType,
+                  change,
+                  changeEvent)
+              } yield (updatedRows, changeEventTimestamp)
             }
           }
 
@@ -642,28 +712,28 @@ private[r2dbc] class DurableStateDao(settings: StateSettings, connectionFactory:
             }
           }
 
-          val changeHandler = changeHandlers.get(entityType)
-          val changeHandlerHint = changeHandler.map(_ => " with change handler").getOrElse("")
-
-          r2dbcExecutor.withConnection(s"delete [$persistenceId]$changeHandlerHint") { connection =>
-            for {
-              updatedRows <- R2dbcExecutor.updateOneInTx(updateStatement(connection))
-              _ <- changeHandler match {
-                case None          => FutureDone
-                case Some(handler) => if (updatedRows == 1) processChange(handler, connection, change) else FutureDone
-              }
-            } yield updatedRows
+          r2dbcExecutor.withConnection(s"delete [$persistenceId]${changeLogHint(entityType, changeEvent)}") {
+            connection =>
+              for {
+                updatedRows <- R2dbcExecutor.updateOneInTx(updateStatement(connection))
+                changeEventTimestamp <- writeChangeEventAndCallChangeHandler(
+                  connection,
+                  updatedRows,
+                  entityType,
+                  change,
+                  changeEvent)
+              } yield (updatedRows, changeEventTimestamp)
           }
         }
       }
 
-      result.map { updatedRows =>
+      result.map { case (updatedRows, changeEventTimestamp) =>
         if (updatedRows != 1)
           throw new IllegalStateException(
             s"Delete failed: durable state for persistence id [$persistenceId] could not be updated to revision [$revision]")
         else {
           log.debug("Deleted durable state for persistenceId [{}] to revision [{}]", persistenceId, revision)
-          Done
+          changeEventTimestamp
         }
       }
 
