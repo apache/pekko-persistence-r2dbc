@@ -177,7 +177,7 @@ private[r2dbc] object H2Connections {
         state_payload BYTEA NOT NULL,
         tags TEXT ARRAY,
 
-        PRIMARY KEY(persistence_id, revision)
+        PRIMARY KEY(persistence_id)
       )""" +: sliceIndex(tableWithSchema, "revision", createSliceIndexes)
 
   private def sliceIndex(tableWithSchema: String, sequenceColumn: String, createSliceIndexes: Boolean): Seq[String] =

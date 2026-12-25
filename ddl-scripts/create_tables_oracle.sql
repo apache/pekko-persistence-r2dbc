@@ -70,7 +70,7 @@ CREATE TABLE IF NOT EXISTS durable_state (
   state_ser_manifest VARCHAR2(255 CHAR),
   state_payload BLOB,
   tags CLOB CHECK (tags IS JSON), -- stored as a JSON array of strings
-  PRIMARY KEY(persistence_id, revision)
+  PRIMARY KEY(persistence_id)
 );
 
 CREATE INDEX IF NOT EXISTS durable_state_slice_idx ON durable_state(slice, entity_type, db_timestamp, revision);

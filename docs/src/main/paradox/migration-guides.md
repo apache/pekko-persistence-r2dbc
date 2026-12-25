@@ -161,7 +161,7 @@ These changes are only needed if you use the @ref:[queries that use snapshots as
 `eventsByPersistenceIdStartingFromSnapshot` and `currentEventsByPersistenceIdStartingFromSnapshot`.
 
 The `snapshot` table needs two new columns, `db_timestamp` and `tags`, populated from the corresponding events in the
-`event_journal` table, and a new index. The `ddl-scripts/migration` directory contains a script per database that does
+`event_journal` table, and a new index. The `ddl-scripts/migration/2.0` directory contains a script per database that does
 all three steps:
 
 * PostgreSQL (both the `BYTEA` and the `JSONB` schema): `snapshot_start_from_snapshot_postgres.sql`
@@ -215,3 +215,34 @@ These changes can be made in a rolling update process:
 
 As long as `start-from-snapshot.enabled` is off the snapshot plugin doesn't use the new columns, so the schema change
 is not needed if you don't use these queries.
+
+## Durable State primary key in 2.0.0
+
+The primary key of the `durable_state` table is `persistence_id` in the schema of 2.0.0. It was `persistence_id, revision`
+in earlier versions, which doesn't prevent that there is more than one row for a persistence id. That could happen when
+two writers for the same persistence id were running at the same time, for example in a cluster split brain, and one of
+them stored its first revision after the other one had already updated the state
+([Issue 628](https://github.com/apache/pekko-persistence-r2dbc/issues/628)).
+
+The plugin works with both primary keys. Since 2.0.0 it checks that there is no row for the persistence id before it stores
+the first revision, also with the old primary key. Changing the primary key of existing tables is recommended, because the
+check alone doesn't cover writes that are made at exactly the same time.
+
+First check if there are persistence ids with more than one row:
+
+```sql
+SELECT persistence_id, COUNT(*) FROM durable_state GROUP BY persistence_id HAVING COUNT(*) > 1;
+```
+
+If there are, decide for each of them which row to keep and delete the others, while the entity is not running. The row
+with the highest revision is not necessarily the right one, because the rows were written by different writers.
+
+Then run the script for your database from the `ddl-scripts/migration/2.0` directory. The comments in the scripts describe if
+the applications must be stopped. Run it for each table if you have configured a `custom-table`.
+
+* PostgreSQL (both the `BYTEA` and the `JSONB` schema): `durable_state_primary_key_postgres.sql`
+* Yugabyte: `durable_state_primary_key_yugabyte.sql`
+* MySQL and MariaDB: `durable_state_primary_key_mysql.sql`
+* Oracle: `durable_state_primary_key_oracle.sql`
+
+There is no script for H2. Tables of an H2 file database that were created by an earlier version keep the old primary key.
