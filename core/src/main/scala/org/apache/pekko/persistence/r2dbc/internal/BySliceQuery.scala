@@ -21,6 +21,7 @@ import scala.collection.immutable
 import scala.concurrent.ExecutionContext
 import scala.concurrent.Future
 import scala.concurrent.duration.Duration
+import scala.concurrent.duration.DurationInt
 import scala.concurrent.duration.FiniteDuration
 import scala.jdk.DurationConverters._
 
@@ -220,6 +221,9 @@ import org.slf4j.Logger
      */
     def countBucketsMayChange: Boolean
 
+    // A scoped DAO can require a fresh bounded estimate: omitted keys in its result must not retain stale counts.
+    def replaceBucketEstimatesOnRefresh: Boolean = false
+
     def countBuckets(
         entityType: String,
         minSlice: Int,
@@ -345,7 +349,28 @@ import org.slf4j.Logger
       minSlice: Int,
       maxSlice: Int,
       offset: Offset,
-      filterEventsBeforeSnapshots: Envelope => Boolean = (_: Envelope) => true): Source[Envelope, NotUsed] = {
+      filterEventsBeforeSnapshots: Envelope => Boolean = (_: Envelope) => true): Source[Envelope, NotUsed] =
+    liveBySlices(logPrefix, entityType, minSlice, maxSlice, offset, filterEventsBeforeSnapshots, None)
+
+  def liveBySlicesWithWakeups(
+      logPrefix: String,
+      entityType: String,
+      minSlice: Int,
+      maxSlice: Int,
+      offset: Offset,
+      wakeupSource: Source[Unit, NotUsed],
+      filterEventsBeforeSnapshots: Envelope => Boolean = (_: Envelope) => true): Source[Envelope, NotUsed] =
+    liveBySlices(
+      logPrefix, entityType, minSlice, maxSlice, offset, filterEventsBeforeSnapshots, Some(wakeupSource))
+
+  private def liveBySlices(
+      logPrefix: String,
+      entityType: String,
+      minSlice: Int,
+      maxSlice: Int,
+      offset: Offset,
+      filterEventsBeforeSnapshots: Envelope => Boolean,
+      wakeupSource: Option[Source[Unit, NotUsed]]): Source[Envelope, NotUsed] = {
     val initialOffset = toTimestampOffset(offset)
 
     if (log.isDebugEnabled())
@@ -430,7 +455,10 @@ import org.slf4j.Logger
       state.backtracking && state.rowCount < settings.bufferSize - state.backtrackingExpectFiltered
     }
 
-    def idleCountAfter(state: QueryState): Long = if (state.rowCount == 0) state.idleCount + 1 else 0
+    def idleCountAfter(state: QueryState, supplemental: Boolean): Long =
+      if (state.rowCount != 0) 0
+      else if (supplemental) state.idleCount
+      else state.idleCount + 1
 
     def switchToBacktracking(state: QueryState, newIdleCount: Long): Boolean =
       settings.backtrackingEnabled && !state.backtracking && state.latest != TimestampOffset.Zero &&
@@ -448,7 +476,7 @@ import org.slf4j.Logger
     // behind-current-time behind, and might not see events from transactions that are committed late.
     def startsCaughtUpBacktrackingRound(state: QueryState): Boolean =
       progressMarker.isDefined && !state.backtracking && state.rowCount == 0 && state.latestQueryUnbounded &&
-      switchToBacktracking(state, idleCountAfter(state))
+      switchToBacktracking(state, idleCountAfter(state, supplemental = false))
 
     // The cutoff of the round is read once, before the round starts, from the clock that the database evaluates the
     // behindCurrentTime condition of the backtracking queries with. It is the upper bound of all queries of the
@@ -470,8 +498,8 @@ import org.slf4j.Logger
       }
     }
 
-    def nextQuery(state: QueryState): (QueryState, Option[Source[Envelope, NotUsed]]) = {
-      val newIdleCount = idleCountAfter(state)
+    def nextQuery(state: QueryState, supplemental: Boolean): (QueryState, Option[Source[Envelope, NotUsed]]) = {
+      val newIdleCount = idleCountAfter(state, supplemental)
       val toBacktracking = switchToBacktracking(state, newIdleCount)
       val fromBacktracking = !toBacktracking && switchFromBacktracking(state)
       val progress: Option[Envelope] =
@@ -588,13 +616,26 @@ import org.slf4j.Logger
 
     // filter after ContinuousQuery so that the filtered envelopes still update the query state,
     // otherwise a page of only filtered rows would never move the offset forward
-    ContinuousQuery[QueryState, Envelope](
-      initialState = QueryState.empty.copy(latest = initialOffset),
-      updateState = nextOffset,
-      delayNextQuery = delayNextQuery,
-      nextQuery = nextQuery,
-      beforeQuery = beforeLiveQuery)
-      .filter(env => isProgressMarker(env) || filterEventsBeforeSnapshots(env))
+    val initialState = QueryState.empty.copy(latest = initialOffset)
+    val ordinary: QueryState => (QueryState, Option[Source[Envelope, NotUsed]]) = nextQuery(_, supplemental = false)
+    val query = wakeupSource match {
+      case Some(signals)
+          if settings.behindCurrentTime < settings.refreshInterval &&
+          100.millis < settings.refreshInterval =>
+        // Give the newest committed event time to enter the normal database visibility window. All SQL cut-offs
+        // remain unchanged, and the regular poll still runs if this earlier query does not see the row.
+        val wakeDelay = if (settings.behindCurrentTime > 100.millis) settings.behindCurrentTime else 100.millis
+        val wakeups = ContinuousQuery.Wakeups[QueryState, Envelope](
+          signals, wakeDelay, settings.refreshInterval,
+          state => !state.backtracking && !switchToBacktracking(state, idleCountAfter(state, supplemental = false)),
+          nextQuery(_, supplemental = true))
+        ContinuousQuery.withWakeups[QueryState, Envelope](initialState, nextOffset, delayNextQuery, ordinary,
+          beforeLiveQuery,
+          wakeups)
+      case _ =>
+        ContinuousQuery[QueryState, Envelope](initialState, nextOffset, delayNextQuery, ordinary, beforeLiveQuery)
+    }
+    query.filter(env => isProgressMarker(env) || filterEventsBeforeSnapshots(env))
   }
 
   private def beforeQuery(
@@ -625,7 +666,9 @@ import org.slf4j.Logger
 
       val futureState =
         dao.countBuckets(entityType, minSlice, maxSlice, fromTimestamp, Buckets.Limit).map { counts =>
-          val newBuckets = state.buckets.clearUntil(fromTimestamp).add(counts)
+          val newBuckets =
+            if (dao.replaceBucketEstimatesOnRefresh) Buckets.empty.add(counts)
+            else state.buckets.clearUntil(fromTimestamp).add(counts)
           val newState = state.copy(buckets = newBuckets)
           if (log.isDebugEnabled) {
             val sum = counts.iterator.map { case Bucket(_, count) => count }.sum

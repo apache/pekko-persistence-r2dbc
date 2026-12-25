@@ -19,12 +19,18 @@ import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
+import scala.concurrent.ExecutionContext
+
 import org.apache.pekko
+import pekko.NotUsed
 import pekko.actor.typed.ActorRef
 import pekko.actor.typed.ActorSystem
 import pekko.actor.typed.Extension
 import pekko.actor.typed.ExtensionId
+import pekko.actor.typed.MailboxSelector
 import pekko.actor.typed.pubsub.Topic
+import pekko.actor.typed.scaladsl.Behaviors
+import pekko.actor.typed.scaladsl.adapter._
 import pekko.annotation.InternalApi
 import pekko.persistence.FilteredPayload
 import pekko.persistence.Persistence
@@ -34,6 +40,7 @@ import pekko.persistence.query.TimestampOffset
 import pekko.persistence.query.typed.EventEnvelope
 import pekko.persistence.r2dbc.PublishEventsDynamicSettings
 import pekko.persistence.typed.PersistenceId
+import pekko.stream.scaladsl.Source
 
 import org.slf4j.LoggerFactory
 
@@ -42,6 +49,7 @@ import org.slf4j.LoggerFactory
  */
 @InternalApi private[pekko] object PubSub extends ExtensionId[PubSub] {
   private val log = LoggerFactory.getLogger(classOf[PubSub])
+  private val wakeupSubscriberId = new AtomicLong
 
   def createExtension(system: ActorSystem[?]): PubSub = new PubSub(system)
 
@@ -90,6 +98,31 @@ import org.slf4j.LoggerFactory
       maxSlice: Int): Set[ActorRef[Topic.Command[EventEnvelope[Event]]]] = {
     (minSlice to maxSlice).map(eventTopic[Event](entityType, _)).toSet
   }
+
+  /**
+   * Best-effort scheduling hints for queries which cannot expose a published event or its offset.
+   * Convert at the subscription boundary so only a single Unit, never an envelope, can be queued by the stream.
+   */
+  private[r2dbc] def queryWakeups(entityType: String, minSlice: Int, maxSlice: Int): Source[Unit, NotUsed] =
+    Source.queue[Unit](1).watchTermination { (signals, stopped) =>
+      val behavior = Behaviors.setup[Any] { context =>
+        eventTopics[Any](entityType, minSlice, maxSlice).foreach(_ ! Topic.Subscribe(context.self.narrow))
+        Behaviors.receiveMessage {
+          case env: EventEnvelope[?] =>
+            // The topic may cover a whole slice bucket, not only this query's exact range.
+            if (env.entityType == entityType && minSlice <= env.slice && env.slice <= maxSlice)
+              signals.offer(())
+            Behaviors.same
+          case _ => Behaviors.unhandled
+        }
+      }
+      val subscriber = system.systemActorOf(
+        behavior, s"r2dbc-query-wake-${PubSub.wakeupSubscriberId.incrementAndGet()}", MailboxSelector.bounded(16))
+      // Stop is a system message, so teardown cannot be lost to the bounded mailbox.
+      // Topic's death watch then removes the subscriber.
+      stopped.onComplete(_ => system.classicSystem.stop(subscriber.toClassic))(ExecutionContext.parasitic)
+      NotUsed
+    }
 
   private def topicName(entityType: String, slice: Int): String = {
     val range = sliceRangeLookup.computeIfAbsent(
