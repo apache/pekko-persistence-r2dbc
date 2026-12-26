@@ -198,8 +198,9 @@ queries on other nodes. This is configured with `pekko.actor.typed.pubsub.startu
 `pekko.actor.typed.pubsub.startup-replay-buffer-size`, see
 @extref:[Distributed Publish Subscribe](pekko:typed/distributed-pub-sub.html).
 
-This is best effort. An event is not delivered via pub-sub to a subscriber that becomes known after the replay window,
-or if the buffer was full or disabled when the event was published. Such events are not lost, they are emitted by the
+This is best effort. A subscriber that becomes known after an event was published doesn't receive it via pub-sub if the
+replay window has closed by then, or if the buffer was full or disabled when the event was published. A query can also
+drop an event that it received via pub-sub, see the next section. Such events are not lost, they are emitted by the
 database query.
 
 ### Published events and backtracking

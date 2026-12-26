@@ -103,8 +103,8 @@ class EventsBySlicePubSubClusterSpec
   }
 
   override protected def afterAll(): Unit = {
-    writerTestKit.shutdownTestKit()
-    super.afterAll()
+    try writerTestKit.shutdownTestKit()
+    finally super.afterAll()
   }
 
   "EventsBySlices pub-sub in a cluster" should {
