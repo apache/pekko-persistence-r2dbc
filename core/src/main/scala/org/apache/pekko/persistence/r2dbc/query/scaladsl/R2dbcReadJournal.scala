@@ -218,17 +218,23 @@ final class R2dbcReadJournal(system: ExtendedActorSystem, config: Config, cfgPat
       ConnectionFactorySettings.closeCallsExceeding(factoryConfig))
   }
 
-  // Construct this source only after the committed bootstrap state permits the journal phase.
+  // Construct this source only after the committed bootstrap state permits the journal phase. A pub-sub
+  // notification may wake a poll, but never supplies data, acknowledges a snapshot or advances the offset.
   private def pinnedJournalEvents[Event](
       generation: UUID,
       logPrefix: String,
       entityType: String,
       minSlice: Int,
       maxSlice: Int,
-      offset: TimestampOffset): Source[EventEnvelope[Event], NotUsed] =
-    createBySlice(QueryDao.forPinnedSnapshots(settings, config, generation), progressMarker = None)
+      offset: TimestampOffset): Source[EventEnvelope[Event], NotUsed] = {
+    // Wake-ups do not merge PubSub envelopes. There is no skipPubSubTooFarAhead stage to remove progress markers.
+    val query = createBySlice(QueryDao.forPinnedSnapshots(settings, config, generation), progressMarker = None)
       .asInstanceOf[BySliceQuery[SerializedJournalRow, EventEnvelope[Event]]]
-      .liveBySlices(logPrefix, entityType, minSlice, maxSlice, offset)
+    if (settings.journalPublishEvents)
+      query.liveBySlicesWithWakeups(logPrefix, entityType, minSlice, maxSlice, offset,
+        PubSub(typedSystem).queryWakeups(entityType, minSlice, maxSlice))
+    else query.liveBySlices(logPrefix, entityType, minSlice, maxSlice, offset)
+  }
 
   @InternalApi private[pekko] def eventsBySlicesStartingFromPinnedSnapshots[Snapshot, Event](
       generation: UUID,
