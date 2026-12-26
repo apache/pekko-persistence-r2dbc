@@ -220,6 +220,9 @@ import org.slf4j.Logger
      */
     def countBucketsMayChange: Boolean
 
+    // A scoped DAO can require a fresh bounded estimate: omitted keys in its result must not retain stale counts.
+    def replaceBucketEstimatesOnRefresh: Boolean = false
+
     def countBuckets(
         entityType: String,
         minSlice: Int,
@@ -625,7 +628,9 @@ import org.slf4j.Logger
 
       val futureState =
         dao.countBuckets(entityType, minSlice, maxSlice, fromTimestamp, Buckets.Limit).map { counts =>
-          val newBuckets = state.buckets.clearUntil(fromTimestamp).add(counts)
+          val newBuckets =
+            if (dao.replaceBucketEstimatesOnRefresh) Buckets.empty.add(counts)
+            else state.buckets.clearUntil(fromTimestamp).add(counts)
           val newState = state.copy(buckets = newBuckets)
           if (log.isDebugEnabled) {
             val sum = counts.iterator.map { case Bucket(_, count) => count }.sum

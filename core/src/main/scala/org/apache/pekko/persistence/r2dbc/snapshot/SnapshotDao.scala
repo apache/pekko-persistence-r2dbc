@@ -169,7 +169,7 @@ private[r2dbc] class SnapshotDao(settings: SnapshotSettings, connectionFactory: 
       case _                => s"slice BETWEEN $minSlice AND $maxSlice"
     }
 
-  private def collectSerializedSnapshot(row: Row): SerializedSnapshotRow = {
+  private[r2dbc] def collectSerializedSnapshot(row: Row): SerializedSnapshotRow = {
     val persistenceId = row.get("persistence_id", classOf[String])
     val writeTimestamp = row.get[java.lang.Long]("write_timestamp", classOf[java.lang.Long])
     // db_timestamp and tags columns are only used when start-from-snapshot is enabled
