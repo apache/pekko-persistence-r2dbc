@@ -213,6 +213,29 @@ class PinnedSnapshotInstallSpec extends ScalaTestWithActorTestKit(TestConfig.con
       assert((resumed.persistenceId, resumed.sequenceNr, resumed.event) == (("Widget|B", 2L, "tail-B")))
     }
 
+    "resume with an uncovered event that is older than its snapshot after the covered events have been deleted" in
+    withDeployment { d =>
+      d.install()
+      d.prepareSnapshots()
+      // Clocks can differ between nodes, so a later sequence number can have an earlier timestamp.
+      d.owner.sql(s"""
+        DELETE FROM ${d.schema}.event_journal WHERE persistence_id = 'Widget|A' AND seq_nr = 1;
+        UPDATE ${d.schema}.event_journal SET db_timestamp = '2020-02-01'
+          WHERE persistence_id = 'Widget|A' AND seq_nr = 2;""")
+      val id = UUID.randomUUID()
+      await(d.owner.bootstrap.create(id, "Widget", 0, 0, TimestampOffset.Zero))
+      def from(offset: Offset) =
+        d.reader.journal.eventsBySlicesStartingFromPinnedSnapshots[String, String](
+          id, "Widget", 0, 0, offset, value => "snapshot-" + value)
+      val snapshots = await(from(TimestampOffset.Zero).take(2).runWith(Sink.seq))
+      assert(snapshots.map(_.event) == Seq("snapshot-A", "snapshot-B"))
+      d.reader.ack(id, "Widget|A", 1L)
+      d.reader.ack(id, "Widget|B", 1L)
+      val tail = await(from(snapshots.last.offset).take(2).runWith(Sink.seq))
+      assert(tail.map(e => (e.persistenceId, e.sequenceNr, e.event)) ==
+        Seq(("Widget|A", 2L, "tail-A"), ("Widget|B", 2L, "tail-B")))
+    }
+
     "restart standalone processing after the last committed effect and admit only the uncovered journal" in
     withDeployment { d =>
       import PinnedSnapshotBootstrap.ApplySnapshotEffect
