@@ -31,6 +31,7 @@ import pekko.persistence.r2dbc.TestActors.Persister.PersistWithAck
 import pekko.persistence.r2dbc.TestConfig
 import pekko.persistence.r2dbc.TestData
 import pekko.persistence.r2dbc.TestDbLifecycle
+import pekko.persistence.r2dbc.cleanup.scaladsl.EventSourcedCleanup
 import pekko.persistence.r2dbc.internal.EnvelopeOrigin
 import pekko.persistence.r2dbc.query.javadsl.{ R2dbcReadJournal => JavadslR2dbcReadJournal }
 import pekko.persistence.r2dbc.query.scaladsl.R2dbcReadJournal
@@ -148,6 +149,31 @@ class EventsBySliceStartingFromSnapshotSpec
           env.event shouldBe s"e-$i"
           EnvelopeOrigin.fromSnapshot(env) shouldBe false
         }
+        assertFinished(result)
+      }
+
+      "return the snapshot when the events up to its sequence number have been deleted" in new Setup {
+        persister ! PersistWithAck("e-1-snap", probe.ref)
+        probe.expectMessage(Done)
+        snapshotAckProbe.expectMessage(1L)
+        persister ! PersistWithAck("e-2", probe.ref)
+        probe.expectMessage(Done)
+        testKit.stop(persister)
+        new EventSourcedCleanup(system).cleanupBeforeSnapshot(persistenceId.id).futureValue
+        query.timestampOf(persistenceId.id, 1L).futureValue shouldBe None
+
+        val result: TestSubscriber.Probe[EventEnvelope[String]] =
+          doQuery(entityType, slice, slice, NoOffset)
+            .runWith(sinkProbe)
+            .request(3)
+
+        val snapshotEnv = result.expectNext()
+        snapshotEnv.event shouldBe expectedSnapshotEvent(1)
+        snapshotEnv.sequenceNr shouldBe 1L
+        EnvelopeOrigin.fromSnapshot(snapshotEnv) shouldBe true
+        val env = result.expectNext()
+        env.event shouldBe "e-2"
+        EnvelopeOrigin.fromSnapshot(env) shouldBe false
         assertFinished(result)
       }
 
