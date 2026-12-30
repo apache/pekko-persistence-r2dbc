@@ -22,6 +22,8 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
 
+import io.r2dbc.spi.R2dbcDataIntegrityViolationException
+
 import org.apache.pekko
 import pekko.actor.testkit.typed.scaladsl.LogCapturing
 import pekko.actor.testkit.typed.scaladsl.ScalaTestWithActorTestKit
@@ -38,7 +40,6 @@ import org.scalatest.wordspec.AnyWordSpecLike
 
 import com.typesafe.config.Config
 import com.typesafe.config.ConfigFactory
-import io.r2dbc.spi.R2dbcDataIntegrityViolationException
 
 object DurableStatePrimaryKeySpec {
   val legacyTable = "state_legacy_key"

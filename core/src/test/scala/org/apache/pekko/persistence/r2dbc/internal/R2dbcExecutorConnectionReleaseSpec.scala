@@ -19,8 +19,8 @@ package org.apache.pekko.persistence.r2dbc.internal
 
 import java.time.{ Duration => JDuration }
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.function.Consumer
 import java.util.function.BiFunction
+import java.util.function.Consumer
 import java.util.function.Predicate
 
 import scala.collection.immutable

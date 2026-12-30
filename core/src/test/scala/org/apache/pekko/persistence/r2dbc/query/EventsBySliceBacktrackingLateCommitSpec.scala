@@ -23,6 +23,10 @@ import java.util.concurrent.TimeUnit
 import scala.annotation.tailrec
 import scala.concurrent.duration._
 
+import io.r2dbc.spi.Connection
+import io.r2dbc.spi.Statement
+import reactor.core.publisher.Mono
+
 import org.apache.pekko
 import pekko.actor.testkit.typed.scaladsl.LogCapturing
 import pekko.actor.testkit.typed.scaladsl.ScalaTestWithActorTestKit
@@ -52,10 +56,6 @@ import pekko.stream.testkit.scaladsl.TestSink
 import org.scalatest.wordspec.AnyWordSpecLike
 
 import com.typesafe.config.ConfigFactory
-
-import io.r2dbc.spi.Connection
-import io.r2dbc.spi.Statement
-import reactor.core.publisher.Mono
 
 object EventsBySliceBacktrackingLateCommitSpec {
   private val config = ConfigFactory
