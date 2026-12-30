@@ -33,7 +33,7 @@ jobs:
 
       - name: Build 2.0.x Documentation
         run: |-
-          sbt "set ThisBuild / version := \"2.0.0-M1\"; docs/paradox; unidoc"
+          sbt "set ThisBuild / version := \"2.0.0\"; docs/paradox; unidoc"
 
       # Create directory structure upfront since rsync does not create intermediate directories otherwise
       - name: Create 2.0.x directory structure

@@ -19,6 +19,76 @@
 
 Apache Pekko Persistence R2DBC 1.0.0 is based on Akka Persistence R2DBC 0.7.7.
 
+## Upgrading from 1.x to 2.0.0
+
+Apache Pekko Persistence R2DBC 2.0.0 requires Apache Pekko 2.1.0 and Java 17. Scala 2.12 is not supported. See also the
+@ref:[release notes](release-notes/releases-2.0.md). If you use MySQL, read about the
+@ref:[time zone change](#mysql-time-zone-in-2-0-0) and the change of the tags format below before upgrading.
+
+If you use Durable State, changing the primary key of the `durable_state` table is recommended, see
+@ref:[Durable State primary key in 2.0.0](#durable-state-primary-key-in-2-0-0).
+
+### MySQL tags
+
+This is only needed if you use MySQL and have stored events or durable state with tags. Versions before 2.0.0 stored the
+tags as comma separated text, for example `red,green`. Since 2.0.0 they are stored as a JSON array, for example
+`["red","green"]`. Queries such as `eventsBySlices` fail with an `IllegalStateException` with the message
+`tags JSON is not a JSON array` when they read an event with tags in the old format.
+
+Stop all applications that use a 1.x version, back up the tables and convert the tags before starting the new version.
+Use the table names and schema that you have configured:
+
+```sql
+UPDATE event_journal
+  SET tags = CONCAT('[', REPLACE(JSON_QUOTE(tags), ',', '","'), ']')
+  WHERE tags IS NOT NULL AND tags NOT LIKE '["%';
+UPDATE durable_state
+  SET tags = CONCAT('[', REPLACE(JSON_QUOTE(tags), ',', '","'), ']')
+  WHERE tags IS NOT NULL AND tags NOT LIKE '["%';
+```
+
+Rows that are already converted are not changed if the statements are run again. A tag that contains a comma can't be
+distinguished from two tags in the old format, and is converted to two tags.
+
+The `tags` columns have the type `JSON` instead of `TEXT` in the new schema. The plugin works with both, so changing the
+type is optional. It must be done after converting the tags:
+
+```sql
+ALTER TABLE event_journal MODIFY tags JSON;
+ALTER TABLE durable_state MODIFY tags JSON;
+```
+
+Convert the tags before running `snapshot_start_from_snapshot_mysql.sql`, see
+@ref:[Snapshots as starting points for queries](#eventsBySlicesStartingFromSnapshots), because it copies the tags of the
+events to a `JSON` column.
+
+### Deleting Durable State
+
+In 1.2.0, deleting a durable state with a revision removed the row from the `durable_state` table. Since 2.0.0 the row is
+kept without a value and with the revision of the delete, see @ref:[Deletes](durable-state-store.md#deletes):
+
+* `getObject` returns no value and the revision of the delete, instead of revision 0. If you use the
+  `DurableStateStore` API directly, the next `upsertObject` must use that revision + 1, and not start from 1 again.
+* `changesBySlices` and `currentChangesBySlices` emit a `DeletedDurableState`. Projections and other consumers of these
+  queries must handle it.
+* To remove the row, use the @ref:[DurableStateCleanup tool](cleanup.md#durable-state-cleanup-tool) or
+  `deleteObject` with revision 0.
+
+Version 1.2.0 doesn't recognize the rows of deleted states. It reads them as a state with the value `null`, and its
+queries emit them as an `UpdatedDurableState` with the value `null`. Avoid deleting durable state while nodes with 1.x
+and 2.0.0 are running at the same time, for example during a rolling update.
+
+### Publishing of events is enabled by default
+
+`pekko.persistence.r2dbc.journal.publish-events` is now `on` by default. It was `off` in 1.x. This reduces the latency of
+`eventsBySlices` queries, but uses more CPU and network resources, see
+@ref:[Publish events for lower latency of eventsBySlices](query.md#publish-events-for-lower-latency-of-eventsbyslices).
+Use this configuration for the previous behavior:
+
+```hocon
+pekko.persistence.r2dbc.journal.publish-events = off
+```
+
 ## MySQL time zone in 2.0.0
 
 Since 2.0.0 the plugin sets the `connectionTimeZone` option of the MySQL driver to `UTC` and
@@ -154,7 +224,7 @@ pekko.projection.r2dbc.offset-store {
 ## Snapshots as starting points for queries
 
 The queries that use snapshots as starting points are new in Apache Pekko Persistence R2DBC 2.0.0, which requires
-Apache Pekko 2.0.0. The query interfaces they implement are defined in Pekko Persistence Query 2.0.0.
+Apache Pekko 2.1.0. The query interfaces they implement are defined in Pekko Persistence Query 2.0.0.
 
 These changes are only needed if you use the @ref:[queries that use snapshots as starting points](query.md#eventsbyslicesstartingfromsnapshots):
 `eventsBySlicesStartingFromSnapshots`, `currentEventsBySlicesStartingFromSnapshots`,
